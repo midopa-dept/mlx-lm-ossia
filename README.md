@@ -1,3 +1,39 @@
+# mlx-lm-ossia
+
+A community MIT fork of [`ml-explore/mlx-lm`](https://github.com/ml-explore/mlx-lm)
+(Copyright © 2023 Apple Inc., MIT License; based on upstream `main` at
+[`ab9fe474e9e2`](https://github.com/ml-explore/mlx-lm/commit/ab9fe474e9e2bb5ce876c519ff576d0d71f06bde))
+adding 16GB Apple Silicon QLoRA post-training (**DPO**, **SimPO**, and
+verifier-hooked **GRPO**) and three core runtime primitives while remaining
+100% compatible with `import mlx_lm` and standard `mlx-lm` LoRA adapters.
+
+### Additions over upstream `ml-explore/mlx-lm`
+
+* **Cache-aware, idempotent `grad_checkpoint`** (`mlx_lm.tuner.trainer`):
+  skips `mx.checkpoint` when a non-`None` KV cache is passed (including `*args`
+  wrappers), ignores duplicate wrapping, and preserves eval-mode calibration
+  behavior (`dynamic_quant`).
+* **EOS stop-token preservation in `batch_generate`** (`mlx_lm.generate`):
+  adds `include_stop_tokens: bool = False` so RL rollouts retain terminating
+  EOS tokens and their behavior log-probabilities.
+* **Zero-extra-memory `disable_adapters` context manager**
+  (`mlx_lm.tuner.utils`, `mlx_lm.tuner.lora`, `mlx_lm.models.afm7.layers`):
+  atomically disables LoRA layers for base-model reference passes with a
+  `scale == 0` short-circuit that skips LoRA matmuls and dropout (avoiding
+  fp16 `0 * inf = NaN` and RNG state drift).
+* **`mlx_lm.ossia` post-training package** (`mlx_lm.ossia`, CLI `mlx_lm.ossia`
+  / `mlx_lm ossia`): QLoRA offline DPO (precomputed reference logprobs + exact
+  chain-rule split backward), reference-free SimPO, and online verifier-hooked
+  GRPO with Schulman `k3` KL regularization. Saved adapters use standard
+  `adapters.safetensors` + `adapter_config.json` and load directly with
+  `mlx_lm.load`, `mlx_lm.generate`, and `mlx_lm.fuse`.
+
+See **[docs/OSSIA.md](docs/OSSIA.md)** for installation, CLI and Python API
+usage, custom verifier hooks, memory architecture, and Apple M4 16GB
+benchmarks.
+
+---
+
 ## MLX LM 
 
 MLX LM is a Python package for generating text and fine-tuning large language
