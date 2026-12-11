@@ -12,9 +12,13 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from mlx_lm.layers.moe import SwitchLinear
 from mlx_lm.models import mistral3
-from mlx_lm.tuner.lora import LoRALinear
+from mlx_lm.models.afm7.layers import FusedLinear
+from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
+from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
 from mlx_lm.tuner.utils import (
+    disable_adapters,
     linear_to_lora_layers,
     load_adapter_weights,
     load_adapters,
@@ -296,6 +300,270 @@ class TestLoadAdapterWeights(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             load_adapter_weights(model, path=path, fine_tune_type="lora")
         self.assertIn("lora_typo", str(cm.exception))
+
+
+class TestDisableAdapters(unittest.TestCase):
+    def test_lora_linear_and_quantized_linear(self):
+        mx.random.seed(0)
+        x = mx.random.normal((2, 32))
+
+        for quantized in (False, True):
+            with self.subTest(quantized=quantized):
+                base = nn.Linear(32, 16, bias=True)
+                if quantized:
+                    base = base.to_quantized(group_size=32, bits=4)
+                expected = base(x)
+                mx.eval(expected)
+
+                adapter = LoRALinear.from_base(base, r=4, scale=2.5)
+                adapter.lora_b = mx.random.normal(adapter.lora_b.shape)
+                adapted = adapter(x)
+                mx.eval(adapted)
+                self.assertFalse(mx.allclose(adapted, expected))
+
+                with disable_adapters(adapter) as disabled:
+                    self.assertIs(disabled, adapter)
+                    out = adapter(x)
+                    mx.eval(out)
+                    self.assertTrue(mx.array_equal(out, expected))
+
+                self.assertEqual(adapter.scale, 2.5)
+                restored = adapter(x)
+                mx.eval(restored)
+                self.assertTrue(mx.array_equal(restored, adapted))
+
+    def test_lora_switch_linear(self):
+        mx.random.seed(1)
+        x = mx.random.normal((2, 1, 32))
+        indices = mx.array([[0], [1]], dtype=mx.uint32)
+
+        for quantized in (False, True):
+            with self.subTest(quantized=quantized):
+                base = SwitchLinear(32, 16, num_experts=2, bias=False)
+                if quantized:
+                    base = base.to_quantized(group_size=32, bits=4)
+                expected = base(x, indices)
+                mx.eval(expected)
+
+                adapter = LoRASwitchLinear.from_base(base, r=4, scale=3.0)
+                adapter.lora_b = mx.random.normal(adapter.lora_b.shape)
+                adapted = adapter(x, indices)
+                mx.eval(adapted)
+                self.assertFalse(mx.allclose(adapted, expected))
+
+                with disable_adapters(adapter):
+                    out = adapter(x, indices)
+                    mx.eval(out)
+                    self.assertTrue(mx.array_equal(out, expected))
+
+                self.assertEqual(adapter.scale, 3.0)
+                restored = adapter(x, indices)
+                mx.eval(restored)
+                self.assertTrue(mx.array_equal(restored, adapted))
+
+    def test_lora_embedding(self):
+        mx.random.seed(2)
+        tokens = mx.array([0, 3, 5])
+        hidden = mx.random.normal((3, 16))
+
+        base = nn.Embedding(8, 16)
+        expected_emb = base(tokens)
+        expected_lin = base.as_linear(hidden)
+        mx.eval(expected_emb, expected_lin)
+
+        adapter = LoRAEmbedding.from_base(base, r=4, scale=4.0)
+        adapter.lora_b = mx.random.normal(adapter.lora_b.shape)
+        adapted_emb = adapter(tokens)
+        adapted_lin = adapter.as_linear(hidden)
+        mx.eval(adapted_emb, adapted_lin)
+        self.assertFalse(mx.allclose(adapted_emb, expected_emb))
+        self.assertFalse(mx.allclose(adapted_lin, expected_lin))
+
+        with disable_adapters(adapter):
+            out_emb = adapter(tokens)
+            out_lin = adapter.as_linear(hidden)
+            mx.eval(out_emb, out_lin)
+            self.assertTrue(mx.array_equal(out_emb, expected_emb))
+            self.assertTrue(mx.array_equal(out_lin, expected_lin))
+
+        self.assertEqual(adapter.scale, 4.0)
+        self.assertTrue(mx.array_equal(adapter(tokens), adapted_emb))
+        self.assertTrue(mx.array_equal(adapter.as_linear(hidden), adapted_lin))
+
+    def test_fused_lora_linear(self):
+        mx.random.seed(3)
+        x = mx.random.normal((2, 16))
+        base = FusedLinear(16, [8, 8])
+        expected = base(x)
+        mx.eval(*expected)
+
+        adapter = base.to_lora(r=4, scale=2.0)
+        adapter.lora_b = [mx.random.normal(b.shape) for b in adapter.lora_b]
+        adapted = adapter(x)
+        mx.eval(*adapted)
+        self.assertFalse(mx.allclose(adapted[0], expected[0]))
+
+        with disable_adapters(adapter):
+            out = adapter(x)
+            mx.eval(*out)
+            for yi, ei in zip(out, expected):
+                self.assertTrue(mx.array_equal(yi, ei))
+
+        self.assertEqual(adapter.scale, 2.0)
+
+    def test_restores_on_exception_nested_and_lazy_eval(self):
+        mx.random.seed(4)
+
+        class ModelWithScale(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = 0.25
+                self.proj = LoRALinear.from_base(nn.Linear(8, 4), r=2, scale=5.0)
+                self.proj.lora_b = mx.random.normal(self.proj.lora_b.shape)
+
+            def __call__(self, x):
+                return self.scale * self.proj(x)
+
+        model = ModelWithScale()
+        x = mx.random.normal((2, 8))
+        expected = model.scale * model.proj.linear(x)
+        mx.eval(expected)
+
+        # Exception inside the block must still restore scales.
+        with self.assertRaises(RuntimeError):
+            with disable_adapters(model):
+                self.assertEqual(model.proj.scale, 0.0)
+                self.assertEqual(model.scale, 0.25)
+                raise RuntimeError("boom")
+        self.assertEqual(model.proj.scale, 5.0)
+        self.assertEqual(model.scale, 0.25)
+
+        # Nested contexts and lazy evaluation after exiting the context.
+        with disable_adapters(model):
+            with disable_adapters(model):
+                lazy_out = model(x)
+            self.assertEqual(model.proj.scale, 0.0)
+        self.assertEqual(model.proj.scale, 5.0)
+        mx.eval(lazy_out)
+        self.assertTrue(mx.array_equal(lazy_out, expected))
+
+    def test_rejects_dora_without_mutating_lora_scales(self):
+        for dora_module in (
+            DoRALinear.from_base(nn.Linear(8, 4), r=2, scale=2.0),
+            DoRAEmbedding.from_base(nn.Embedding(8, 4), r=2, scale=2.0),
+        ):
+            with self.subTest(module=type(dora_module).__name__):
+                with self.assertRaises(ValueError):
+                    with disable_adapters(dora_module):
+                        pass
+
+        class MixedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lora = LoRALinear.from_base(nn.Linear(8, 4), r=2, scale=3.5)
+                self.dora = DoRALinear.from_base(nn.Linear(8, 4), r=2, scale=2.0)
+
+        mixed = MixedModel()
+        with self.assertRaises(ValueError):
+            with disable_adapters(mixed):
+                pass
+        # Validation runs before any mutation, so lora.scale stays intact.
+        self.assertEqual(mixed.lora.scale, 3.5)
+
+    def test_short_circuits_fp16_overflow_and_preserves_rng(self):
+        # Large fp16 LoRA weights overflow to inf; short-circuiting avoids 0 * inf = nan.
+        x = mx.ones((1, 2), dtype=mx.float16)
+
+        lin = nn.Linear(2, 1, bias=False)
+        lin.weight = mx.ones((1, 2), dtype=mx.float16)
+        lora_lin = LoRALinear.from_base(lin, r=1, dropout=0.5, scale=2.0)
+        lora_lin.lora_a = mx.full((2, 1), 200.0, dtype=mx.float16)
+        lora_lin.lora_b = mx.full((1, 1), 200.0, dtype=mx.float16)
+        with disable_adapters(lora_lin):
+            out = lora_lin(x)
+            mx.eval(out)
+            self.assertTrue(mx.array_equal(out, lin(x)))
+
+        # SwitchLinear fp16 overflow check.
+        sw = SwitchLinear(2, 1, num_experts=1, bias=False)
+        sw.weight = mx.ones((1, 1, 2), dtype=mx.float16)
+        lora_sw = LoRASwitchLinear.from_base(sw, r=1, dropout=0.5, scale=2.0)
+        lora_sw.lora_a = mx.full((1, 1, 2), 200.0, dtype=mx.float16)
+        lora_sw.lora_b = mx.full((1, 1, 1), 200.0, dtype=mx.float16)
+        idx = mx.array([[0]], dtype=mx.uint32)
+        with disable_adapters(lora_sw):
+            out_sw = lora_sw(x[:, None, :], idx)
+            mx.eval(out_sw)
+            self.assertTrue(mx.array_equal(out_sw, sw(x[:, None, :], idx)))
+
+        # Embedding (__call__ and as_linear) fp16 overflow check.
+        emb = nn.Embedding(2, 2)
+        emb.weight = mx.ones((2, 2), dtype=mx.float16)
+        lora_emb = LoRAEmbedding.from_base(emb, r=1, dropout=0.5, scale=2.0)
+        lora_emb.lora_a = mx.full((2, 1), 200.0, dtype=mx.float16)
+        lora_emb.lora_b = mx.full((1, 2), 200.0, dtype=mx.float16)
+        toks = mx.array([0, 1])
+        with disable_adapters(lora_emb):
+            out_emb = lora_emb(toks)
+            out_as_lin = lora_emb.as_linear(x)
+            mx.eval(out_emb, out_as_lin)
+            self.assertTrue(mx.array_equal(out_emb, emb(toks)))
+            self.assertTrue(mx.array_equal(out_as_lin, emb.as_linear(x)))
+
+        # FusedLoRALinear fp16 overflow check.
+        fused = FusedLinear(2, [1, 1])
+        fused.weight = mx.ones((2, 2), dtype=mx.float16)
+        lora_fused = fused.to_lora(r=1, dropout=0.5, scale=2.0)
+        lora_fused.lora_a = [mx.full((2, 1), 200.0, dtype=mx.float16)] * 2
+        lora_fused.lora_b = [mx.full((1, 1), 200.0, dtype=mx.float16)] * 2
+        with disable_adapters(lora_fused):
+            out_fused = lora_fused(x)
+            mx.eval(*out_fused)
+            for yi, ei in zip(out_fused, fused(x)):
+                self.assertTrue(mx.array_equal(yi, ei))
+
+        # Dropout in train mode must not advance RNG state while disabled.
+        lora_lin.train()
+        mx.random.seed(13)
+        mx.eval(lin(x))
+        expected_rand = mx.random.uniform(shape=(4,))
+        mx.eval(expected_rand)
+
+        mx.random.seed(13)
+        with disable_adapters(lora_lin):
+            mx.eval(lora_lin(x))
+        actual_rand = mx.random.uniform(shape=(4,))
+        mx.eval(actual_rand)
+        self.assertTrue(mx.array_equal(actual_rand, expected_rand))
+
+    def test_restores_scales_on_mid_entry_failure_and_shared_module(self):
+        class ReadOnlyAdapter(nn.Module):
+            lora_a = lora_b = True
+
+            @property
+            def scale(self):
+                return 7.0
+
+            def fuse(self):
+                return None
+
+        model = nn.Module()
+        model.normal = LoRALinear.from_base(nn.Linear(8, 4), r=2, scale=5.0)
+        model.locked = ReadOnlyAdapter()
+
+        with self.assertRaises(AttributeError):
+            with disable_adapters(model):
+                pass
+        self.assertEqual(model.normal.scale, 5.0)
+
+        # Shared adapter referenced twice must still disable and restore cleanly.
+        shared = nn.Module()
+        lora = LoRALinear.from_base(nn.Linear(8, 4), r=2, scale=6.0)
+        shared.a = lora
+        shared.b = lora
+        with disable_adapters(shared):
+            self.assertEqual(lora.scale, 0.0)
+        self.assertEqual(lora.scale, 6.0)
 
 
 if __name__ == "__main__":

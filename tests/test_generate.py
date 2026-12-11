@@ -1,11 +1,13 @@
 # Copyright © 2024 Apple Inc.
 
 import concurrent.futures
+import math
 import random
 import unittest
 from typing import List
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from mlx_lm.generate import (
     BatchGenerator,
@@ -1085,6 +1087,134 @@ class TestGenerate(unittest.TestCase):
             stats.wall_time,
             places=6,
         )
+
+
+class TestBatchGenerateIncludeStopTokens(unittest.TestCase):
+    VOCAB_SIZE = 8
+    EOS_ID = 7
+    HIGH_LOGIT = 10.0
+
+    class _DummyModel(nn.Module):
+        def __init__(self, transitions, vocab_size, high_logit):
+            super().__init__()
+            table = mx.zeros((vocab_size, vocab_size), dtype=mx.float32)
+            for src, dst in transitions.items():
+                table[src, dst] = high_logit
+            self.table = table
+
+        def make_cache(self):
+            return []
+
+        def __call__(self, inputs, cache=None):
+            return self.table[inputs]
+
+    class _DummyTokenizer:
+        def __init__(self, eos_token_ids):
+            self.eos_token_ids = set(eos_token_ids)
+            self._vocab = {
+                1: "a",
+                2: "b",
+                3: "c",
+                4: "d",
+                5: "e",
+                6: "f",
+                7: "<eos>",
+            }
+
+        def decode(self, token_ids):
+            return "".join(self._vocab[t] for t in token_ids)
+
+    def setUp(self):
+        # 1 -> 2 -> 3 -> 7 (EOS); 4 <-> 5 (hits max_tokens); 6 -> 7 (immediate EOS).
+        transitions = {1: 2, 2: 3, 3: 7, 4: 5, 5: 4, 6: 7, 7: 7}
+        self.model = self._DummyModel(transitions, self.VOCAB_SIZE, self.HIGH_LOGIT)
+        self.tokenizer = self._DummyTokenizer({self.EOS_ID})
+        self.expected_lp = self.HIGH_LOGIT - math.log(
+            math.exp(self.HIGH_LOGIT) + (self.VOCAB_SIZE - 1)
+        )
+
+    def test_include_stop_tokens_false_default(self):
+        response = batch_generate(
+            self.model,
+            self.tokenizer,
+            [[1], [4], [6]],
+            max_tokens=4,
+            return_token_ids=True,
+            return_logprobs=True,
+        )
+        self.assertEqual(response.token_ids, [[2, 3], [5, 4, 5, 4], []])
+        self.assertEqual(response.texts, ["bc", "eded", ""])
+        for ids, lps in zip(response.token_ids, response.logprobs):
+            self.assertEqual(len(ids), len(lps))
+            for lp in lps:
+                self.assertAlmostEqual(lp, self.expected_lp, places=4)
+
+    def test_include_stop_tokens_true(self):
+        response = batch_generate(
+            self.model,
+            self.tokenizer,
+            [[1], [4], [6]],
+            max_tokens=4,
+            return_token_ids=True,
+            return_logprobs=True,
+            include_stop_tokens=True,
+        )
+        self.assertEqual(response.token_ids, [[2, 3, 7], [5, 4, 5, 4], [7]])
+        self.assertEqual(response.texts, ["bc<eos>", "eded", "<eos>"])
+        for ids, lps in zip(response.token_ids, response.logprobs):
+            self.assertEqual(len(ids), len(lps))
+            for lp in lps:
+                self.assertAlmostEqual(lp, self.expected_lp, places=4)
+
+    def test_include_stop_tokens_on_max_tokens_boundary(self):
+        # Token 3 is EOS (7), which coincides with max_tokens=3.
+        excluded = batch_generate(
+            self.model,
+            self.tokenizer,
+            [[1]],
+            max_tokens=3,
+            return_token_ids=True,
+            return_logprobs=True,
+            include_stop_tokens=False,
+        )
+        included = batch_generate(
+            self.model,
+            self.tokenizer,
+            [[1]],
+            max_tokens=3,
+            return_token_ids=True,
+            return_logprobs=True,
+            include_stop_tokens=True,
+        )
+        self.assertEqual(excluded.token_ids, [[2, 3]])
+        self.assertEqual(len(excluded.logprobs[0]), 2)
+        self.assertEqual(excluded.texts, ["bc"])
+        self.assertEqual(included.token_ids, [[2, 3, 7]])
+        self.assertEqual(len(included.logprobs[0]), 3)
+        self.assertEqual(included.texts, ["bc<eos>"])
+
+    def test_include_stop_tokens_optional_fields(self):
+        texts_only = batch_generate(
+            self.model,
+            self.tokenizer,
+            [[1]],
+            max_tokens=4,
+            include_stop_tokens=True,
+        )
+        self.assertIsNone(texts_only.token_ids)
+        self.assertIsNone(texts_only.logprobs)
+        self.assertEqual(texts_only.texts, ["bc<eos>"])
+
+        logprobs_only = batch_generate(
+            self.model,
+            self.tokenizer,
+            [[1]],
+            max_tokens=4,
+            return_logprobs=True,
+            include_stop_tokens=True,
+        )
+        self.assertIsNone(logprobs_only.token_ids)
+        self.assertEqual(len(logprobs_only.logprobs[0]), 3)
 
 
 if __name__ == "__main__":

@@ -2022,6 +2022,7 @@ def batch_generate(
     return_prompt_caches: bool = False,
     return_token_ids: bool = False,
     return_logprobs: bool = False,
+    include_stop_tokens: bool = False,
     **kwargs,
 ) -> BatchResponse:
     """
@@ -2046,6 +2047,9 @@ def batch_generate(
           sampled token for each generated token. Useful for reinforcement
           learning (e.g. RLOO, PPO) where behavior log-probabilities are needed
           for importance weighting. Default: ``False``.
+       include_stop_tokens (bool): Include the stop token that terminated
+          generation in ``texts``, ``token_ids``, and ``logprobs``.
+          Default: ``False``.
        kwargs: The remaining options get passed to :obj:`BatchGenerator`.
           See :obj:`BatchGenerator` for more details.
     """
@@ -2079,7 +2083,7 @@ def batch_generate(
                             f"[batch_generate] Finished processing {fin}/{num_samples} ...",
                             end="\r",
                         )
-                if r.finish_reason != "stop":
+                if include_stop_tokens or r.finish_reason != "stop":
                     results[r.uid].append(r.token)
                     if return_logprobs:
                         logprob_results[r.uid].append(r.logprobs[r.token].item())

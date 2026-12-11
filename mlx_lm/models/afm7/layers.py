@@ -66,8 +66,10 @@ class FusedLoRALinear(nn.Module):
         self.lora_b = [mx.zeros((r, od)) for od in output_dims]
 
     def __call__(self, x):
-        dt = x.dtype
         y = self.linear(x)
+        if self.scale == 0:
+            return y
+        dt = x.dtype
         x = self.dropout(x)
         z = [(x @ a) @ b for a, b in zip(self.lora_a, self.lora_b)]
         return tuple(yi + (self.scale * zi).astype(dt) for yi, zi in zip(y, z))

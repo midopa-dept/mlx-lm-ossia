@@ -3,8 +3,9 @@
 import json
 import re
 import types
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Iterator
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -21,6 +22,8 @@ from .lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
 
 _ADAPTER_LEAVES = ("lora_a", "lora_b", "m")
 _LAYER_PARAMETER = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
+_LORA_MODULES = (LoRALinear, LoRASwitchLinear, LoRAEmbedding)
+_DORA_MODULES = (DoRALinear, DoRAEmbedding)
 
 
 def build_schedule(schedule_config: Dict):
@@ -252,6 +255,61 @@ def remove_lora_layers(model: nn.Module) -> nn.Module:
     if len(reset_layers) > 0:
         model.update_modules(tree_unflatten(reset_layers))
     return model
+
+
+def _is_lora_adapter(module: nn.Module) -> bool:
+    return isinstance(module, _LORA_MODULES) or (
+        hasattr(module, "lora_a")
+        and hasattr(module, "lora_b")
+        and hasattr(module, "scale")
+        and hasattr(module, "fuse")
+    )
+
+
+@contextmanager
+def disable_adapters(model: nn.Module) -> Iterator[nn.Module]:
+    """
+    Temporarily disable LoRA adapters by setting each adapter's ``scale`` to
+    ``0.0`` and restoring the original scales on exit.
+
+    Because ``scale`` is a Python float, calls inside this context must run
+    outside ``mx.compile`` (or in a separately compiled function).
+
+    Args:
+        model (nn.Module): The model containing LoRA adapter modules.
+
+    Yields:
+        nn.Module: The same model with its LoRA adapters disabled.
+
+    Raises:
+        ValueError: If ``model`` contains DoRA modules, whose learned
+            magnitude parameter ``m`` is not undone by setting ``scale`` to
+            zero.
+    """
+    adapters = []
+    seen = set()
+    for _, module in model.named_modules():
+        if id(module) in seen:
+            continue
+        seen.add(id(module))
+        if isinstance(module, _DORA_MODULES) or (
+            _is_lora_adapter(module) and hasattr(module, "m")
+        ):
+            raise ValueError(
+                f"disable_adapters does not support {type(module).__name__}."
+            )
+        if _is_lora_adapter(module):
+            adapters.append((module, module.scale))
+
+    restored = []
+    try:
+        for module, scale in adapters:
+            module.scale = 0.0
+            restored.append((module, scale))
+        yield model
+    finally:
+        for module, scale in reversed(restored):
+            module.scale = scale
 
 
 def print_trainable_parameters(model):

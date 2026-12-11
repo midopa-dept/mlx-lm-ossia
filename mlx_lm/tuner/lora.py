@@ -94,6 +94,8 @@ class LoRALinear(nn.Module):
 
     def __call__(self, x):
         y = self.linear(x)
+        if self.scale == 0:
+            return y
         z = (self.dropout(x) @ self.lora_a) @ self.lora_b
         return y + (self.scale * z).astype(x.dtype)
 
@@ -180,6 +182,8 @@ class LoRASwitchLinear(nn.Module):
 
     def __call__(self, x, indices, sorted_indices=False):
         y = self.linear(x, indices, sorted_indices=sorted_indices)
+        if self.scale == 0:
+            return y
         z = mx.gather_mm(
             self.dropout(x),
             self.lora_a.swapaxes(-1, -2),
@@ -275,11 +279,15 @@ class LoRAEmbedding(nn.Module):
 
     def __call__(self, x):
         y = self.embedding(x)
+        if self.scale == 0:
+            return y
         z = self.dropout(self.lora_a[x] @ self.lora_b)
         out = y + (self.scale * z).astype(y.dtype)
         return out
 
     def as_linear(self, x):
         y = self.embedding.as_linear(x)
+        if self.scale == 0:
+            return y
         z = (self.dropout(x) @ self.lora_b.T) @ self.lora_a.T
         return y + (self.scale * z).astype(x.dtype)
