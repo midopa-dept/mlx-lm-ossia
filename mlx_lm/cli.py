@@ -15,6 +15,7 @@ def main():
         "generate",
         "lora",
         "manage",
+        "ossia",
         "perplexity",
         "awq",
         "dwq",

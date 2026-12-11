@@ -1,0 +1,119 @@
+# Copyright © 2026 midopa-dept
+
+"""QLoRA DPO, SimPO, and verifier-hooked GRPO post-training for mlx-lm."""
+
+from typing import Optional
+
+from ..tuner.trainer import grad_checkpoint
+from ..tuner.utils import disable_adapters
+from .data import (
+    build_preference_pairs,
+    encode_prompt,
+    encode_prompt_and_response,
+    load_jsonl,
+)
+from .dpo import (
+    DPOConfig,
+    PreferenceTrainResult,
+    SimPOConfig,
+    StepMetrics,
+    dpo_loss_and_metrics,
+    dpo_step_grads_joint,
+    dpo_step_grads_split,
+    simpo_loss_and_metrics,
+    simpo_step_grads_joint,
+    simpo_step_grads_split,
+    train_dpo,
+    train_simpo,
+)
+from .grpo import (
+    GRPOConfig,
+    GRPOStepMetrics,
+    GRPOTrainResult,
+    Rollout,
+    VerifierFn,
+    arithmetic_verifier,
+    compute_group_advantages,
+    generate_group_rollouts,
+    grpo_sequence_loss,
+    json_answer_verifier,
+    load_verifier,
+    schulman_k3_kl,
+    train_grpo,
+)
+from .logprobs import (
+    PreferencePair,
+    TokenizedSequence,
+    attach_ref_logprobs,
+    build_response_mask,
+    collate_sequences,
+    mean_logprobs,
+    per_token_logprobs_from_logits,
+    precompute_ref_logprobs,
+    sequence_logprobs,
+)
+from .utils import (
+    LoRAConfig,
+    apply_lora,
+    count_parameters,
+    enable_grad_checkpoint,
+    load_quantized_model,
+    save_adapter,
+)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    from .cli import main as _cli_main
+
+    return _cli_main(argv)
+
+
+__all__ = [
+    "DPOConfig",
+    "GRPOConfig",
+    "GRPOStepMetrics",
+    "GRPOTrainResult",
+    "LoRAConfig",
+    "PreferencePair",
+    "PreferenceTrainResult",
+    "Rollout",
+    "SimPOConfig",
+    "StepMetrics",
+    "TokenizedSequence",
+    "VerifierFn",
+    "apply_lora",
+    "arithmetic_verifier",
+    "attach_ref_logprobs",
+    "build_preference_pairs",
+    "build_response_mask",
+    "collate_sequences",
+    "compute_group_advantages",
+    "count_parameters",
+    "disable_adapters",
+    "dpo_loss_and_metrics",
+    "dpo_step_grads_joint",
+    "dpo_step_grads_split",
+    "enable_grad_checkpoint",
+    "encode_prompt",
+    "encode_prompt_and_response",
+    "generate_group_rollouts",
+    "grad_checkpoint",
+    "grpo_sequence_loss",
+    "json_answer_verifier",
+    "load_jsonl",
+    "load_quantized_model",
+    "load_verifier",
+    "main",
+    "mean_logprobs",
+    "per_token_logprobs_from_logits",
+    "precompute_ref_logprobs",
+    "save_adapter",
+    "schulman_k3_kl",
+    "sequence_logprobs",
+    "simpo_loss_and_metrics",
+    "simpo_step_grads_joint",
+    "simpo_step_grads_split",
+    "train_dpo",
+    "train_grpo",
+    "train_simpo",
+]
