@@ -18,6 +18,7 @@ Key features for 16GB Apple Silicon unified memory:
 
 from __future__ import annotations
 
+import math
 import random
 import time
 import warnings
@@ -487,9 +488,15 @@ def _run_preference_loop(
         scale = 1.0 / float(acc_count)
         avg_grads = tree_map(lambda g: g * scale, acc_grads)
         clipped_grads, grad_norm = optim.clip_grad_norm(avg_grads, max_grad_norm)
-        optimizer.update(model, clipped_grads)
-        mx.eval(model.trainable_parameters(), optimizer.state, grad_norm)
+        mx.eval(grad_norm)
         grad_norm_val = float(grad_norm.item())
+        if not math.isfinite(grad_norm_val):
+            raise ValueError(
+                f"Non-finite gradient norm ({grad_norm_val!r}) at {algorithm} "
+                f"step {opt_step + 1}; aborting before optimizer update."
+            )
+        optimizer.update(model, clipped_grads)
+        mx.eval(model.trainable_parameters(), optimizer.state)
         mx.clear_cache()
 
         opt_step += 1

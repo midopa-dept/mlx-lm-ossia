@@ -26,6 +26,21 @@ _LORA_MODULES = (LoRALinear, LoRASwitchLinear, LoRAEmbedding)
 _DORA_MODULES = (DoRALinear, DoRAEmbedding)
 
 
+def _is_adapter_param_name(
+    name: str, leaves: tuple[str, ...] = _ADAPTER_LEAVES
+) -> bool:
+    """Return True for adapter leaf names such as ``*.lora_a`` or ``*.lora_a.0``."""
+    parts = name.rsplit(".", 2)
+    if parts[-1] in leaves:
+        return True
+    return (
+        len(parts) >= 2
+        and parts[-1].isascii()
+        and parts[-1].isdigit()
+        and parts[-2] in leaves
+    )
+
+
 def build_schedule(schedule_config: Dict):
     """
     Build a learning rate schedule from the given config.
@@ -182,7 +197,7 @@ def load_adapter_weights(
         allowed = {
             name: param
             for name, param in params.items()
-            if name.rsplit(".", 1)[-1] in _ADAPTER_LEAVES
+            if _is_adapter_param_name(name)
         }
         weights = _match_by_layer(weights, allowed)
     errors: list[str] = []

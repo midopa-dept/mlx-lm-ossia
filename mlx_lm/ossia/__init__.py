@@ -58,6 +58,7 @@ from .utils import (
     count_parameters,
     enable_grad_checkpoint,
     load_quantized_model,
+    sanitize_model_path,
     save_adapter,
 )
 
@@ -107,6 +108,7 @@ __all__ = [
     "mean_logprobs",
     "per_token_logprobs_from_logits",
     "precompute_ref_logprobs",
+    "sanitize_model_path",
     "save_adapter",
     "schulman_k3_kl",
     "sequence_logprobs",

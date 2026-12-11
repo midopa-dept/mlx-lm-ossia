@@ -219,6 +219,12 @@ def compute_group_advantages(
     n = len(rewards)
     if n == 0:
         return []
+    for idx, r in enumerate(rewards):
+        if not math.isfinite(r):
+            raise ValueError(
+                f"Non-finite reward at group index {idx}: {r!r}. "
+                "All verifier rewards must be finite numbers."
+            )
     mean_r = sum(rewards) / n
     var_r = sum((r - mean_r) ** 2 for r in rewards) / n
     std_r = math.sqrt(max(var_r, 0.0))
@@ -600,7 +606,15 @@ def train_grpo(
                 group = rollouts[
                     p_local_idx * cfg.group_size : (p_local_idx + 1) * cfg.group_size
                 ]
-                group_rewards = [float(verifier(sample, r.text)) for r in group]
+                group_rewards: list[float] = []
+                for g_idx, r in enumerate(group):
+                    rew_val = float(verifier(sample, r.text))
+                    if not math.isfinite(rew_val):
+                        raise ValueError(
+                            f"Verifier returned non-finite reward {rew_val!r} "
+                            f"for prompt {batch_idx[p_local_idx]} rollout {g_idx}."
+                        )
+                    group_rewards.append(rew_val)
                 group_advs = compute_group_advantages(
                     group_rewards,
                     scale_rewards=cfg.scale_rewards,
@@ -750,12 +764,19 @@ def train_grpo(
                 clipped_grads, grad_norm = optim.clip_grad_norm(
                     acc_grads, cfg.max_grad_norm
                 )
+                mx.eval(grad_norm)
+                grad_norm_val = float(grad_norm.item())
+                if not math.isfinite(grad_norm_val):
+                    raise ValueError(
+                        f"Non-finite gradient norm ({grad_norm_val!r}) at GRPO "
+                        f"step {opt_step + 1}; aborting before optimizer update."
+                    )
                 optimizer.update(model, clipped_grads)
-                mx.eval(model.trainable_parameters(), optimizer.state, grad_norm)
+                mx.eval(model.trainable_parameters(), optimizer.state)
                 last_loss = iter_loss
                 last_pg = iter_pg
                 last_kl = iter_kl
-                last_grad_norm = float(grad_norm.item())
+                last_grad_norm = grad_norm_val
                 mx.clear_cache()
 
             upd_dt = time.perf_counter() - upd_t0

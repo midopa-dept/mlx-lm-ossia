@@ -14,6 +14,7 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 
 from ..generate import generate
+from ..tuner.utils import _is_adapter_param_name
 from ..utils import load
 from .data import build_preference_pairs, load_jsonl
 from .dpo import DPOConfig, SimPOConfig, StepMetrics, train_dpo, train_simpo
@@ -500,7 +501,7 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     lora_b_max = max(
         float(mx.max(mx.abs(v)).item())
         for k, v in tree_flatten(reloaded_model.parameters())
-        if k.rsplit(".", 1)[-1] == "lora_b"
+        if _is_adapter_param_name(k, ("lora_b",))
     )
     prompt_str = reloaded_tok.apply_chat_template(
         [

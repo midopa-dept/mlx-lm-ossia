@@ -5,6 +5,7 @@ import unittest
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 
 from mlx_lm.models import llama
 from mlx_lm.ossia import (
@@ -336,6 +337,46 @@ class TestOssiaGRPO(unittest.TestCase):
         self.assertIs(load_verifier("arithmetic"), arithmetic_verifier)
         with self.assertRaises(ValueError):
             load_verifier("nonexistent_verifier")
+
+    def test_grpo_rejects_nonfinite_verifier_rewards_without_mutating_weights(
+        self,
+    ):
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    compute_group_advantages([0.5, bad_val])
+
+                model = _make_tiny_llama(seed=312, vocab_size=32, hidden_size=32)
+                tok = _DummyTokenizer(eos_token_id=2, vocab_size=32)
+                apply_lora(
+                    model,
+                    LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1),
+                )
+                before = {
+                    k: mx.array(v)
+                    for k, v in tree_flatten(model.trainable_parameters())
+                }
+                mx.eval(before)
+
+                with self.assertRaises(ValueError):
+                    train_grpo(
+                        model,
+                        tok,
+                        [{"prompt": "abc"}],
+                        lambda *_: bad_val,
+                        GRPOConfig(
+                            group_size=2,
+                            max_completion_tokens=2,
+                            use_chat_template=False,
+                            seed=11,
+                        ),
+                    )
+
+                after = dict(tree_flatten(model.trainable_parameters()))
+                mx.eval(after)
+                for k, orig in before.items():
+                    self.assertTrue(bool(mx.all(mx.isfinite(after[k])).item()), k)
+                    self.assertTrue(mx.array_equal(after[k], orig), k)
 
 
 if __name__ == "__main__":

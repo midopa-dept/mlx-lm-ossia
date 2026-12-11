@@ -7,8 +7,9 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 
-from mlx_lm.models import llama
+from mlx_lm.models import afm7, llama
 from mlx_lm.ossia import (
     LoRAConfig,
     PreferencePair,
@@ -21,6 +22,7 @@ from mlx_lm.ossia import (
     mean_logprobs,
     per_token_logprobs_from_logits,
     precompute_ref_logprobs,
+    sanitize_model_path,
     save_adapter,
     sequence_logprobs,
 )
@@ -239,6 +241,136 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
         self.assertEqual(len(pairs), 1)
         self.assertLessEqual(pairs[0].chosen.total_len, 6)
         self.assertGreaterEqual(pairs[0].chosen.completion_len, 1)
+
+    def test_afm7_fused_lora_save_adapter_and_load_adapters_roundtrip(self):
+        args = afm7.ModelArgs(
+            model_type="afm7",
+            vocab_size=32,
+            hidden_dim=32,
+            num_layers=1,
+            num_kv_reuse_layers=0,
+            num_heads=4,
+            num_kv_heads=2,
+        )
+        mx.random.seed(111)
+        model = afm7.Model(args)
+        mx.eval(model.parameters())
+
+        lora_cfg = LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1)
+        apply_lora(model, lora_cfg)
+        for _, module in model.named_modules():
+            if _is_lora_adapter(module):
+                if isinstance(module.lora_b, list):
+                    module.lora_b = [
+                        mx.full(b.shape, 0.15, dtype=b.dtype) for b in module.lora_b
+                    ]
+                else:
+                    module.lora_b = mx.full(
+                        module.lora_b.shape, 0.15, dtype=module.lora_b.dtype
+                    )
+        mx.eval(model.trainable_parameters())
+
+        trainable = dict(tree_flatten(model.trainable_parameters()))
+        self.assertEqual(len(trainable), 14)
+
+        x = mx.array([[1, 5, 9, 12]], dtype=mx.int32)
+        expected_logits = model(x)
+        mx.eval(expected_logits)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter_dir = save_adapter(model, Path(tmpdir) / "afm7_adapter", lora_cfg)
+            saved_weights = mx.load(str(adapter_dir / "adapters.safetensors"))
+            self.assertEqual(set(saved_weights.keys()), set(trainable.keys()))
+            self.assertEqual(len(saved_weights), 14)
+            fused_qkv_keys = [k for k in saved_weights if "qkv_proj.lora_" in k]
+            self.assertEqual(len(fused_qkv_keys), 6)
+
+            mx.random.seed(111)
+            fresh_base = afm7.Model(args)
+            mx.eval(fresh_base.parameters())
+            reloaded = load_adapters(fresh_base, str(adapter_dir))
+            reloaded.eval()
+            reloaded_logits = reloaded(x)
+            mx.eval(reloaded_logits)
+
+            max_diff = float(mx.max(mx.abs(reloaded_logits - expected_logits)).item())
+            self.assertLess(max_diff, 1e-5)
+
+    def test_preference_pair_truncation_shares_exact_prompt_prefix(self):
+        class CharTokenizer:
+            eos_token_id = 2
+            eos_token_ids = {2}
+            bos_token_id = 1
+            chat_template = None
+
+            def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+                ids = [3 + (ord(ch) % 28) for ch in text]
+                return ([self.bos_token_id] + ids) if add_special_tokens else ids
+
+        tok = CharTokenizer()
+        pairs = build_preference_pairs(
+            [{"prompt": "abcdef", "chosen": "x", "rejected": "abcd"}],
+            tok,
+            max_seq_len=6,
+        )
+        self.assertEqual(len(pairs), 1)
+        pair = pairs[0]
+        self.assertEqual(pair.chosen.prompt_len, pair.rejected.prompt_len)
+        self.assertEqual(
+            pair.chosen.tokens[: pair.chosen.prompt_len],
+            pair.rejected.tokens[: pair.rejected.prompt_len],
+        )
+        self.assertLessEqual(pair.chosen.total_len, 6)
+        self.assertLessEqual(pair.rejected.total_len, 6)
+        self.assertGreaterEqual(pair.chosen.completion_len, 1)
+        self.assertGreaterEqual(pair.rejected.completion_len, 1)
+
+    def test_save_adapter_sanitizes_local_model_path_and_preserves_hf_repo_id(
+        self,
+    ):
+        self.assertEqual(
+            sanitize_model_path("/tmp/private_dir/Llama-3.2-1B-Instruct"),
+            "Llama-3.2-1B-Instruct",
+        )
+        self.assertEqual(
+            sanitize_model_path("~/local_models/Qwen3-4B"),
+            "Qwen3-4B",
+        )
+        self.assertEqual(
+            sanitize_model_path("meta-llama/Llama-3.2-1B-Instruct"),
+            "meta-llama/Llama-3.2-1B-Instruct",
+        )
+
+        model = _make_tiny_llama(seed=112)
+        lora_cfg = LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1)
+        apply_lora(model, lora_cfg)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            local_dir = save_adapter(
+                model,
+                tmp_path / "local_adapter",
+                lora_cfg,
+                extra_config={
+                    "trainer": "dpo",
+                    "model_path": "/tmp/private_workspace/Llama-3.2-1B-Instruct",
+                },
+            )
+            local_cfg = json.loads((local_dir / "adapter_config.json").read_text())
+            self.assertEqual(local_cfg["model_path"], "Llama-3.2-1B-Instruct")
+            self.assertNotIn("private_workspace", local_cfg["model_path"])
+
+            hf_dir = save_adapter(
+                model,
+                tmp_path / "hf_adapter",
+                lora_cfg,
+                extra_config={
+                    "trainer": "dpo",
+                    "model_path": "meta-llama/Llama-3.2-1B-Instruct",
+                },
+            )
+            hf_cfg = json.loads((hf_dir / "adapter_config.json").read_text())
+            self.assertEqual(hf_cfg["model_path"], "meta-llama/Llama-3.2-1B-Instruct")
 
 
 if __name__ == "__main__":

@@ -83,6 +83,55 @@ def encode_prompt(
     return [int(t) for t in tokenizer.encode(text)]
 
 
+def _encode_response_ids(
+    tokenizer: Any,
+    response: str,
+    *,
+    append_eos: bool = True,
+) -> list[int]:
+    response_ids = [
+        int(t) for t in tokenizer.encode(response, add_special_tokens=False)
+    ]
+    eos_set = _get_eos_id_set(tokenizer)
+    default_eos = _get_default_eos_id(tokenizer)
+    if (
+        append_eos
+        and default_eos is not None
+        and (not response_ids or response_ids[-1] not in eos_set)
+    ):
+        response_ids.append(default_eos)
+    return response_ids
+
+
+def _truncate_prompt_and_responses(
+    prompt_ids: list[int],
+    responses: list[list[int]],
+    max_seq_len: Optional[int],
+) -> tuple[list[int], list[list[int]]]:
+    """Truncate a shared prompt and one or more responses consistently.
+
+    All responses paired with the same prompt receive the exact same truncated
+    ``shared_prompt_ids`` prefix while preserving at least 1 response token
+    whenever a response is non-empty.
+    """
+    if max_seq_len is None:
+        return list(prompt_ids), [list(r) for r in responses]
+    if max_seq_len < 2:
+        raise ValueError(f"max_seq_len must be >= 2, got {max_seq_len}")
+
+    if len(prompt_ids) >= max_seq_len:
+        max_resp_len = max((len(r) for r in responses), default=1)
+        resp_budget = max(1, min(max_resp_len, max_seq_len // 2))
+        keep_prompt = min(len(prompt_ids), max(1, max_seq_len - resp_budget))
+        shared_prompt = prompt_ids[-keep_prompt:] if keep_prompt > 0 else []
+    else:
+        shared_prompt = list(prompt_ids)
+
+    resp_limit = max_seq_len - len(shared_prompt)
+    truncated_responses = [r[:resp_limit] for r in responses]
+    return shared_prompt, truncated_responses
+
+
 def encode_prompt_and_response(
     tokenizer: Any,
     prompt: str | list[dict[str, str]],
@@ -100,32 +149,13 @@ def encode_prompt_and_response(
         system_prompt=system_prompt,
         use_chat_template=use_chat_template,
     )
-    response_ids = [
-        int(t) for t in tokenizer.encode(response, add_special_tokens=False)
-    ]
-    eos_set = _get_eos_id_set(tokenizer)
-    default_eos = _get_default_eos_id(tokenizer)
-    if (
-        append_eos
-        and default_eos is not None
-        and (not response_ids or response_ids[-1] not in eos_set)
-    ):
-        response_ids.append(default_eos)
-
-    tokens = prompt_ids + response_ids
-    prompt_len = len(prompt_ids)
-    if max_seq_len is not None and len(tokens) > max_seq_len:
-        if prompt_len >= max_seq_len:
-            keep_prompt = max(
-                1, max_seq_len - max(1, min(len(response_ids), max_seq_len // 2))
-            )
-            prompt_ids = prompt_ids[-keep_prompt:]
-            prompt_len = len(prompt_ids)
-            tokens = (prompt_ids + response_ids)[:max_seq_len]
-        else:
-            tokens = tokens[:max_seq_len]
-
-    return TokenizedSequence(tokens=tokens, prompt_len=prompt_len)
+    response_ids = _encode_response_ids(tokenizer, response, append_eos=append_eos)
+    shared_prompt, [trunc_resp] = _truncate_prompt_and_responses(
+        prompt_ids, [response_ids], max_seq_len=max_seq_len
+    )
+    return TokenizedSequence(
+        tokens=shared_prompt + trunc_resp, prompt_len=len(shared_prompt)
+    )
 
 
 def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
@@ -153,7 +183,11 @@ def build_preference_pairs(
     use_chat_template: bool = True,
     max_seq_len: Optional[int] = None,
 ) -> list[PreferencePair]:
-    """Convert preference records (``prompt``/``messages``, ``chosen``, ``rejected``)."""
+    """Convert preference records (``prompt``/``messages``, ``chosen``, ``rejected``).
+
+    Enforces that ``chosen`` and ``rejected`` always share the exact same prompt
+    token prefix even when ``max_seq_len`` triggers truncation.
+    """
     pairs: list[PreferencePair] = []
     for idx, rec in enumerate(records):
         prompt = rec.get("messages", rec.get("prompt"))
@@ -164,21 +198,25 @@ def build_preference_pairs(
                 f"Preference record {idx} must contain 'chosen' and 'rejected'."
             )
         rec_sys = rec.get("system", system_prompt)
-        chosen = encode_prompt_and_response(
+        prompt_ids = encode_prompt(
             tokenizer,
             prompt,
-            str(rec["chosen"]),
             system_prompt=rec_sys,
             use_chat_template=use_chat_template,
+        )
+        chosen_resp = _encode_response_ids(tokenizer, str(rec["chosen"]))
+        rejected_resp = _encode_response_ids(tokenizer, str(rec["rejected"]))
+        shared_prompt, [trunc_chosen, trunc_rejected] = _truncate_prompt_and_responses(
+            prompt_ids,
+            [chosen_resp, rejected_resp],
             max_seq_len=max_seq_len,
         )
-        rejected = encode_prompt_and_response(
-            tokenizer,
-            prompt,
-            str(rec["rejected"]),
-            system_prompt=rec_sys,
-            use_chat_template=use_chat_template,
-            max_seq_len=max_seq_len,
+        prompt_len = len(shared_prompt)
+        chosen = TokenizedSequence(
+            tokens=shared_prompt + trunc_chosen, prompt_len=prompt_len
+        )
+        rejected = TokenizedSequence(
+            tokens=shared_prompt + trunc_rejected, prompt_len=prompt_len
         )
         pairs.append(
             PreferencePair(

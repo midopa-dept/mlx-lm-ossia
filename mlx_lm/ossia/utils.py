@@ -14,10 +14,26 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from ..tuner.trainer import grad_checkpoint
-from ..tuner.utils import linear_to_lora_layers
+from ..tuner.utils import _is_adapter_param_name, linear_to_lora_layers
 from ..utils import load, quantize_model
 
-_ADAPTER_LEAF_NAMES = frozenset({"lora_a", "lora_b"})
+_ADAPTER_LEAF_NAMES = ("lora_a", "lora_b")
+
+
+def sanitize_model_path(model_path: str | Path) -> str:
+    """Strip local directory prefixes while preserving Hugging Face repo IDs."""
+    raw = str(model_path).strip()
+    if not raw:
+        return raw
+    p = Path(raw)
+    if (
+        p.is_absolute()
+        or raw.startswith(("~", "./", "../", ".\\", "..\\"))
+        or "\\" in raw
+        or p.exists()
+    ):
+        return p.name
+    return raw
 
 
 @dataclass(slots=True)
@@ -135,7 +151,7 @@ def save_adapter(
     adapter_weights = {
         name: tensor
         for name, tensor in tree_flatten(model.parameters())
-        if name.rsplit(".", 1)[-1] in _ADAPTER_LEAF_NAMES
+        if _is_adapter_param_name(name, _ADAPTER_LEAF_NAMES)
     }
     if not adapter_weights:
         raise ValueError("No LoRA adapter weights ('lora_a'/'lora_b') found in model.")
@@ -151,7 +167,12 @@ def save_adapter(
     if extra_config:
         for k, v in extra_config.items():
             if k not in config_payload:
-                config_payload[k] = v
+                if k == "model_path" and isinstance(v, (str, Path)):
+                    sanitized = sanitize_model_path(v)
+                    if sanitized:
+                        config_payload[k] = sanitized
+                else:
+                    config_payload[k] = v
 
     with open(out_path / "adapter_config.json", "w", encoding="utf-8") as f:
         json.dump(config_payload, f, indent=2, sort_keys=True)

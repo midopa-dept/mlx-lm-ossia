@@ -13,7 +13,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from mlx_lm.layers.moe import SwitchLinear
-from mlx_lm.models import mistral3
+from mlx_lm.models import afm7, mistral3
 from mlx_lm.models.afm7.layers import FusedLinear
 from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
 from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
@@ -300,6 +300,44 @@ class TestLoadAdapterWeights(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             load_adapter_weights(model, path=path, fine_tune_type="lora")
         self.assertIn("lora_typo", str(cm.exception))
+
+    def test_afm7_fused_lora_indexed_tensors_load_and_reject_invalid(self):
+        mx.random.seed(7)
+        args = afm7.ModelArgs(
+            model_type="afm7",
+            vocab_size=32,
+            hidden_dim=32,
+            num_layers=1,
+            num_kv_reuse_layers=0,
+            num_heads=4,
+            num_kv_heads=2,
+        )
+        model = afm7.Model(args)
+        model.freeze()
+        linear_to_lora_layers(model, -1, {"rank": 2, "scale": 2.0, "dropout": 0.0})
+        trainable = dict(tree_flatten(model.trainable_parameters()))
+        self.assertEqual(len(trainable), 14)
+
+        perturbed = {k: mx.random.normal(v.shape) for k, v in trainable.items()}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "adapters.safetensors"
+            mx.save_safetensors(str(path), perturbed)
+            load_adapter_weights(model, path=path, fine_tune_type="lora")
+            loaded = dict(tree_flatten(model.trainable_parameters()))
+            for k, expected in perturbed.items():
+                self.assertTrue(mx.array_equal(loaded[k], expected), k)
+
+            bad_path = Path(tmpdir) / "bad.safetensors"
+            mx.save_safetensors(
+                str(bad_path),
+                {
+                    **perturbed,
+                    "model.layers.0.self_attn.qkv_proj.weight.0": mx.zeros((1,)),
+                },
+            )
+            with self.assertRaises(ValueError) as cm:
+                load_adapter_weights(model, path=bad_path, fine_tune_type="lora")
+            self.assertIn("weight.0", str(cm.exception))
 
 
 class TestDisableAdapters(unittest.TestCase):
