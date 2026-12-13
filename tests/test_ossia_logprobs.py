@@ -961,6 +961,22 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
             self.assertEqual(rec_after, 4096)
             self.assertEqual(current_wired, 10_000_000_000)
 
+        # C5/C11: Switching default_device to CPU before restore_memory_guard STILL
+        # restores the previous Metal wired limit when Metal is available.
+        current_wired = 8192
+        dev_box = {"dev": mx.gpu}
+        with (
+            patch.object(mx, "default_device", side_effect=lambda: dev_box["dev"]),
+            patch.object(mx.metal, "is_available", return_value=True),
+            patch.object(mx, "set_wired_limit", side_effect=_fake_set_wired),
+            patch.object(mx, "set_cache_limit", return_value=5678),
+        ):
+            sw_info = apply_memory_guard(cache_limit_gb=1.0, wired_limit_mb=0)
+            self.assertEqual(current_wired, 0)
+            dev_box["dev"] = mx.cpu
+            restore_memory_guard(sw_info)
+            self.assertEqual(current_wired, 8192)
+
         parser = build_parser()
         parsed = parser.parse_args(
             [

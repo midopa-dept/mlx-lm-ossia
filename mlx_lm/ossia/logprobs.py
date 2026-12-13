@@ -542,11 +542,12 @@ def _ref_payload_digest(entries: Sequence[Sequence[float]]) -> str:
 
 
 def _is_strict_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError, TypeError):
+        return False
 
 
 def save_ref_logprobs_cache(

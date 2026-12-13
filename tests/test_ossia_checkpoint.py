@@ -31,6 +31,7 @@ from mlx_lm.ossia import logprobs as logprobs_mod
 from mlx_lm.ossia import (
     peek_checkpoint,
     precompute_ref_logprobs,
+    save_adapter,
     save_checkpoint,
     train_dpo,
     train_simpo,
@@ -322,7 +323,8 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             )
             self.assertEqual(loaded_conc, first)
 
-            # C10: Invalid UTF-8 bytes handled cleanly in strict and non-strict modes.
+            # C10: Invalid UTF-8 and 400-digit OverflowError integer scores handled cleanly
+            # in both strict mode and refresh (recompute_on_mismatch=True) mode.
             utf8_cache = tmp_path / "bad_utf8.json"
             utf8_cache.write_bytes(b"\xff\xfe\xfd")
             with self.assertRaises(ValueError):
@@ -335,6 +337,28 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                     pairs,
                     batch_size=2,
                     cache_path=utf8_cache,
+                    recompute_on_mismatch=True,
+                ),
+                first,
+            )
+
+            huge_int_cache = tmp_path / "huge_int.json"
+            huge_payload = dict(valid_payload)
+            huge_payload["ref_logprobs"] = [
+                [10**400, -1.0],
+                *valid_payload["ref_logprobs"][1:],
+            ]
+            huge_int_cache.write_text(json.dumps(huge_payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                precompute_ref_logprobs(
+                    model_a, pairs, batch_size=2, cache_path=huge_int_cache
+                )
+            self.assertEqual(
+                precompute_ref_logprobs(
+                    model_a,
+                    pairs,
+                    batch_size=2,
+                    cache_path=huge_int_cache,
                     recompute_on_mismatch=True,
                 ),
                 first,
@@ -569,6 +593,24 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                 latest_before_rejects,
             )
 
+            # R3 (C2): Optimizer with float32 step=1.0 MUST be rejected (expected uint64)
+            # and MUST leave prior LATEST pointer unchanged!
+            bad_step_dtype_flat = dict(valid_opt_flat)
+            bad_step_dtype_flat["step"] = mx.array(1.0, dtype=mx.float32)
+            fresh_opt.state = tree_unflatten(list(bad_step_dtype_flat.items()))
+            fresh_opt._initialized = True
+            with self.assertRaises(ValueError):
+                save_checkpoint(
+                    ckpt_dir,
+                    fresh,
+                    fresh_opt,
+                    CheckpointState(algorithm="dpo", step=1, epoch=0, sample_index=1),
+                )
+            self.assertEqual(
+                (ckpt_dir / "LATEST").read_text(encoding="utf-8"),
+                latest_before_rejects,
+            )
+
             # Reject non-finite optimizer tensor BEFORE writing anything new.
             bad_opt_state = dict(valid_opt_flat)
             bad_opt_state[first_m_key] = mx.full(
@@ -786,6 +828,42 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 _validate_cli_checkpoint_and_paths(alias_overlap)
+
+            # R3 (C2): Hard-linked adapter_config.json rejected by CLI validator, AND
+            # direct save_adapter atomic replacement never mutates the source inode!
+            hardlink_out = tmp_path / "hardlink_out"
+            hardlink_out.mkdir()
+            src_cfg_path = ckpt_dir / gen1_name / "adapter_config.json"
+            src_cfg_before = src_cfg_path.read_bytes()
+            os.link(src_cfg_path, hardlink_out / "adapter_config.json")
+            hardlink_overlap = parser.parse_args(
+                [
+                    "dpo",
+                    "--model",
+                    "org/m",
+                    "--data",
+                    "d.jsonl",
+                    "--resume-from",
+                    str(ckpt_dir),
+                    "--output",
+                    str(hardlink_out),
+                ]
+            )
+            with self.assertRaises(ValueError):
+                _validate_cli_checkpoint_and_paths(hardlink_overlap)
+
+            # Direct save_adapter replaces hard link with a fresh inode without
+            # modifying the source checkpoint's adapter_config.json!
+            save_adapter(
+                fresh,
+                hardlink_out,
+                lora_cfg,
+                extra_config={"trainer": "dpo", "model_path": "org/m"},
+            )
+            self.assertEqual(src_cfg_path.read_bytes(), src_cfg_before)
+            self.assertFalse(
+                os.path.samefile(src_cfg_path, hardlink_out / "adapter_config.json")
+            )
 
             # Original checkpoint root ckpt_dir remains completely intact and loadable!
             verify_m = _make_tiny_llama(seed=410)

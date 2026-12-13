@@ -412,6 +412,12 @@ def save_checkpoint(
     elif isinstance(optimizer.state, dict) and "step" in optimizer.state:
         raw_step_arr = optimizer.state["step"]
         mx.eval(raw_step_arr)
+        if tuple(raw_step_arr.shape) != () or raw_step_arr.dtype != mx.uint64:
+            raise ValueError(
+                "Refusing to save checkpoint: optimizer 'step' must have shape () "
+                f"and dtype uint64, got shape={tuple(raw_step_arr.shape)}, "
+                f"dtype={raw_step_arr.dtype}."
+            )
         raw_step = int(raw_step_arr.item())
         if raw_step != state.step:
             raise ValueError(
@@ -532,8 +538,13 @@ def _expected_optimizer_schema(
 ) -> dict[str, mx.array]:
     prev_state = optimizer._state
     prev_initialized = bool(getattr(optimizer, "_initialized", False))
-    base_scalars = {k: v for k, v in prev_state.items() if isinstance(v, mx.array)}
-    optimizer._state = dict(base_scalars)
+    # Derive top-level scalar schema independently of potentially corrupted live state.
+    fresh_scalars: dict[str, mx.array] = {"step": mx.array(0, dtype=mx.uint64)}
+    if "learning_rate" in prev_state:
+        fresh_scalars["learning_rate"] = mx.array(0.0, dtype=mx.float32)
+    for sched_name in getattr(optimizer, "_schedulers", {}):
+        fresh_scalars[sched_name] = mx.array(0.0, dtype=mx.float32)
+    optimizer._state = fresh_scalars
     optimizer._initialized = False
     try:
         optimizer.init(model.trainable_parameters())

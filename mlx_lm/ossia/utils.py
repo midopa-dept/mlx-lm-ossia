@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -227,7 +229,6 @@ def restore_memory_guard(state: dict[str, Any]) -> None:
         state.get("wired_limit_applied")
         and "prev_wired_limit_bytes" in state
         and hasattr(mx, "set_wired_limit")
-        and mx.default_device() == mx.gpu
         and mx.metal.is_available()
     ):
         mx.set_wired_limit(int(state["prev_wired_limit_bytes"]))
@@ -360,7 +361,26 @@ def save_adapter(
         raise ValueError("No LoRA adapter weights ('lora_a'/'lora_b') found in model.")
 
     mx.eval(adapter_weights)
-    mx.save_safetensors(str(out_path / "adapters.safetensors"), adapter_weights)
+    tmp_weights: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_path,
+            prefix=".adapters.",
+            suffix=".tmp.safetensors",
+            delete=False,
+        ) as tmp:
+            tmp_weights = tmp.name
+        mx.save_safetensors(tmp_weights, adapter_weights)
+        fd = os.open(tmp_weights, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_weights, out_path / "adapters.safetensors")
+        tmp_weights = None
+    finally:
+        if tmp_weights is not None and os.path.exists(tmp_weights):
+            os.unlink(tmp_weights)
 
     config_payload: dict[str, Any] = {
         "fine_tune_type": "lora",
@@ -377,7 +397,25 @@ def save_adapter(
                 else:
                     config_payload[k] = v
 
-    with open(out_path / "adapter_config.json", "w", encoding="utf-8") as f:
-        json.dump(config_payload, f, indent=2, sort_keys=True)
+    encoded_cfg = json.dumps(config_payload, indent=2, sort_keys=True) + "\n"
+    tmp_cfg: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_path,
+            prefix=".adapter_config.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_cfg = tmp.name
+            tmp.write(encoded_cfg)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_cfg, out_path / "adapter_config.json")
+        tmp_cfg = None
+    finally:
+        if tmp_cfg is not None and os.path.exists(tmp_cfg):
+            os.unlink(tmp_cfg)
 
     return out_path

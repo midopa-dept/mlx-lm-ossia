@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import json
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -135,9 +136,32 @@ def _memory_guard_scope(args: argparse.Namespace):
             restore_memory_guard(guard_state)
 
 
+def _same_inode(a: Path, b: Path) -> bool:
+    try:
+        return a.exists() and b.exists() and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def _paths_overlap(a: Path, b: Path) -> bool:
+    if _same_inode(a, b):
+        return True
     ra, rb = a.resolve(), b.resolve()
     return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _export_aliases_dir(export_files: tuple[Path, ...], protected_dir: Path) -> bool:
+    for ef in export_files:
+        if _paths_overlap(ef, protected_dir):
+            return True
+        if ef.exists() and protected_dir.is_dir():
+            try:
+                for candidate in protected_dir.iterdir():
+                    if candidate.is_file() and _same_inode(ef, candidate):
+                        return True
+            except OSError:
+                pass
+    return False
 
 
 def _collect_resume_paths(resume_from: str | Path) -> list[Path]:
@@ -188,8 +212,8 @@ def _validate_cli_checkpoint_and_paths(args: argparse.Namespace) -> None:
 
     if ckpt_dir is not None:
         ckpt_path = Path(ckpt_dir)
-        if _paths_overlap(out_path, ckpt_path) or any(
-            _paths_overlap(ef, ckpt_path) for ef in export_files
+        if _paths_overlap(out_path, ckpt_path) or _export_aliases_dir(
+            export_files, ckpt_path
         ):
             raise ValueError(
                 "--output and --checkpoint-dir must be disjoint directories "
@@ -198,9 +222,7 @@ def _validate_cli_checkpoint_and_paths(args: argparse.Namespace) -> None:
 
     resume_paths = _collect_resume_paths(resume_from) if resume_from is not None else []
     for rp in resume_paths:
-        if _paths_overlap(out_path, rp) or any(
-            _paths_overlap(ef, rp) for ef in export_files
-        ):
+        if _paths_overlap(out_path, rp) or _export_aliases_dir(export_files, rp):
             raise ValueError(
                 "--output must not overlap with --resume-from or its checkpoint "
                 f"generation (got output={args.output!r}, resume_from={resume_from!r})."
