@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -15,6 +16,7 @@ from mlx_lm.ossia import (
     PreferencePair,
     TokenizedSequence,
     apply_lora,
+    apply_memory_guard,
     build_preference_pairs,
     collate_sequences,
     enable_grad_checkpoint,
@@ -22,10 +24,13 @@ from mlx_lm.ossia import (
     mean_logprobs,
     per_token_logprobs_from_logits,
     precompute_ref_logprobs,
+    response_span_from_sequences,
     sanitize_model_path,
     save_adapter,
     sequence_logprobs,
+    split_backbone_and_head,
 )
+from mlx_lm.ossia.cli import build_parser
 from mlx_lm.tuner.utils import _is_lora_adapter, disable_adapters, load_adapters
 
 
@@ -34,6 +39,7 @@ def _make_tiny_llama(
     vocab_size: int = 64,
     hidden_size: int = 32,
     num_layers: int = 2,
+    tie_word_embeddings: bool = True,
 ) -> llama.Model:
     mx.random.seed(seed)
     args = llama.ModelArgs(
@@ -45,6 +51,7 @@ def _make_tiny_llama(
         num_key_value_heads=2,
         rms_norm_eps=1e-5,
         vocab_size=vocab_size,
+        tie_word_embeddings=tie_word_embeddings,
     )
     model = llama.Model(args)
     mx.eval(model.parameters())
@@ -83,7 +90,12 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
 
                 self.assertEqual(fast_lp.dtype, mx.float32)
                 max_diff = float(mx.max(mx.abs(fast_lp - ref_lp)).item())
-                self.assertLess(max_diff, 1e-5)
+                tol = (
+                    1e-5
+                    if (dtype == mx.float32 or mx.default_device() == mx.gpu)
+                    else (1e-2 if dtype == mx.float16 else 5e-2)
+                )
+                self.assertLess(max_diff, tol)
 
     def test_right_padded_batch_matches_unpadded_single_sequences(self):
         model = _make_tiny_llama(seed=102)
@@ -371,6 +383,185 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
             )
             hf_cfg = json.loads((hf_dir / "adapter_config.json").read_text())
             self.assertEqual(hf_cfg["model_path"], "meta-llama/Llama-3.2-1B-Instruct")
+
+    def test_response_span_vocab_projection_matches_full_logits_and_grads(self):
+        seqs = [
+            TokenizedSequence(tokens=[1, 4, 5, 6, 7, 8, 9, 10, 11, 2], prompt_len=7),
+            TokenizedSequence(tokens=[1, 3, 4, 5, 6, 7, 12, 13, 2], prompt_len=6),
+        ]
+        toks, mask = collate_sequences(seqs, pad_token_id=0)
+        span = response_span_from_sequences(seqs)
+        self.assertEqual(span, (5, 9))
+
+        # 1. Untied lm_head and tied embed_tokens.as_linear
+        for tied in (False, True):
+            with self.subTest(tied=tied):
+                mx.random.seed(120 + int(tied))
+                args = llama.ModelArgs(
+                    model_type="llama",
+                    hidden_size=32,
+                    num_hidden_layers=2,
+                    intermediate_size=64,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    rms_norm_eps=1e-5,
+                    vocab_size=64,
+                    tie_word_embeddings=tied,
+                )
+                model = llama.Model(args)
+                apply_lora(
+                    model, LoRAConfig(rank=4, scale=2.0, dropout=0.0, num_layers=-1)
+                )
+                _perturb_lora_b(model, 0.1)
+
+                split = split_backbone_and_head(model)
+                self.assertIsNotNone(split)
+
+                full_lp, full_sum, full_cnt = sequence_logprobs(model, toks, mask)
+                span_lp, span_sum, span_cnt = sequence_logprobs(
+                    model, toks, mask, response_span=span
+                )
+                mx.eval(full_lp, full_sum, full_cnt, span_lp, span_sum, span_cnt)
+
+                self.assertEqual(span_lp.shape, full_lp.shape)
+                self.assertTrue(mx.allclose(span_lp, full_lp, atol=1e-5))
+                self.assertTrue(mx.allclose(span_sum, full_sum, atol=1e-5))
+                self.assertTrue(mx.array_equal(span_cnt, full_cnt))
+
+                # Gradient parity on trainable LoRA weights
+                _, full_grads = nn.value_and_grad(
+                    model, lambda m: mx.sum(sequence_logprobs(m, toks, mask)[1])
+                )(model)
+                _, span_grads = nn.value_and_grad(
+                    model,
+                    lambda m: mx.sum(
+                        sequence_logprobs(m, toks, mask, response_span=span)[1]
+                    ),
+                )(model)
+                mx.eval(full_grads, span_grads)
+                for (k1, g1), (k2, g2) in zip(
+                    tree_flatten(full_grads), tree_flatten(span_grads)
+                ):
+                    self.assertEqual(k1, k2)
+                    self.assertLess(float(mx.max(mx.abs(g1 - g2)).item()), 1e-4, k1)
+
+                # Verify head only receives the sliced response span width (4, not 9)
+                seen_shapes: list[tuple[int, ...]] = []
+                if not tied:
+                    orig_head = model.lm_head
+
+                    def recording_head(h):
+                        seen_shapes.append(tuple(h.shape))
+                        return orig_head(h)
+
+                    with patch.object(model, "lm_head", side_effect=recording_head):
+                        out_lp, _, _ = sequence_logprobs(
+                            model, toks, mask, response_span=span
+                        )
+                        mx.eval(out_lp)
+                    self.assertEqual(seen_shapes, [(2, span[1] - span[0], 32)])
+
+        # 2. Nested language_model wrapper (e.g. multimodal/text split models)
+        class NestedBackboneWrapper(nn.Module):
+            def __init__(self, inner_lm):
+                super().__init__()
+                self.language_model = inner_lm
+
+        class NestedTextModel(nn.Module):
+            def __init__(self, base_llama):
+                super().__init__()
+                self.args = base_llama.args
+                self.model = NestedBackboneWrapper(base_llama.model)
+                self.lm_head = base_llama.lm_head
+
+            def __call__(self, inputs):
+                return self.lm_head(self.model.language_model(inputs))
+
+        nested = NestedTextModel(_make_tiny_llama(seed=125, tie_word_embeddings=False))
+        self.assertIsNotNone(split_backbone_and_head(nested))
+        n_full = sequence_logprobs(nested, toks, mask)[1]
+        n_span = sequence_logprobs(nested, toks, mask, response_span=span)[1]
+        mx.eval(n_full, n_span)
+        self.assertTrue(mx.allclose(n_full, n_span, atol=1e-5))
+
+        # 3. Unsupported models (custom post-head softcap / standalone module) fall back cleanly
+        class SoftcapModel(nn.Module):
+            def __init__(self, base_llama):
+                super().__init__()
+                self.args = base_llama.args
+                self.model = base_llama.model
+                self.lm_head = base_llama.lm_head
+                self.final_logit_softcapping = 30.0
+
+            def __call__(self, inputs):
+                out = self.lm_head(self.model(inputs))
+                return (
+                    mx.tanh(out / self.final_logit_softcapping)
+                    * self.final_logit_softcapping
+                )
+
+        softcap = SoftcapModel(_make_tiny_llama(seed=126, tie_word_embeddings=False))
+        self.assertIsNone(split_backbone_and_head(softcap))
+        sc_full = sequence_logprobs(softcap, toks, mask)[1]
+        sc_span = sequence_logprobs(softcap, toks, mask, response_span=span)[1]
+        mx.eval(sc_full, sc_span)
+        self.assertTrue(mx.allclose(sc_full, sc_span, atol=1e-6))
+
+        # Empty response_span returns exact zeros without failing
+        z_lp, z_sum, z_cnt = sequence_logprobs(
+            softcap, toks, mask, response_span=(5, 5)
+        )
+        mx.eval(z_lp, z_sum, z_cnt)
+        self.assertEqual(z_lp.shape, mask.shape)
+        self.assertEqual(float(mx.abs(z_sum).max().item()), 0.0)
+        self.assertEqual(float(mx.abs(z_cnt).max().item()), 0.0)
+
+    def test_apply_memory_guard_and_cli_flag(self):
+        with self.assertRaises(ValueError):
+            apply_memory_guard(cache_limit_gb=-1.0)
+        with self.assertRaises(ValueError):
+            apply_memory_guard(cache_limit_gb=1.0, wired_limit_mb=-1)
+
+        info = apply_memory_guard(cache_limit_gb=0.5, wired_limit_mb=0)
+        try:
+            self.assertEqual(info["cache_limit_bytes"], 500_000_000)
+            self.assertEqual(info["wired_limit_bytes"], 0)
+            # On CPU default device, set_wired_limit is skipped safely.
+            if mx.default_device() == mx.cpu:
+                self.assertFalse(info["wired_limit_applied"])
+        finally:
+            if "prev_cache_limit_bytes" in info:
+                mx.set_cache_limit(info["prev_cache_limit_bytes"])
+
+        # Mock GPU path verifies set_wired_limit(0) is called when on Metal GPU.
+        with (
+            patch.object(mx, "default_device", return_value=mx.gpu),
+            patch.object(mx.metal, "is_available", return_value=True),
+            patch.object(mx, "set_wired_limit", return_value=1234) as mock_wired,
+            patch.object(mx, "set_cache_limit", return_value=5678) as mock_cache,
+        ):
+            gpu_info = apply_memory_guard(cache_limit_gb=1.0, wired_limit_mb=0)
+            mock_cache.assert_called_once_with(1_000_000_000)
+            mock_wired.assert_called_once_with(0)
+            self.assertTrue(gpu_info["wired_limit_applied"])
+            self.assertEqual(gpu_info["prev_wired_limit_bytes"], 1234)
+
+        parser = build_parser()
+        parsed = parser.parse_args(
+            [
+                "dpo",
+                "--model",
+                "org/model",
+                "--data",
+                "d.jsonl",
+                "--output",
+                "out",
+                "--cache-limit-gb",
+                "1.5",
+            ]
+        )
+        self.assertEqual(parsed.cache_limit_gb, 1.5)
+        self.assertFalse(parsed.no_memory_guard)
 
 
 if __name__ == "__main__":

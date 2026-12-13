@@ -9,7 +9,7 @@ materializes a full ``[B, L, V]`` float32 ``log_softmax`` tensor.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -126,10 +126,109 @@ def per_token_logprobs_from_logits(
     return -mx.fast.cross_entropy(logits, targets.astype(mx.int32))
 
 
+def _has_custom_logit_postproc(model: nn.Module, backbone: nn.Module) -> bool:
+    if getattr(model, "sharding_group", None) is not None:
+        return True
+    if getattr(model, "final_logit_softcapping", None) is not None:
+        return True
+    for obj in (
+        getattr(model, "args", None),
+        getattr(getattr(model, "args", None), "text", None),
+        getattr(backbone, "args", None),
+    ):
+        if obj is None:
+            continue
+        if getattr(obj, "final_logit_softcapping", None) is not None:
+            return True
+        if getattr(obj, "logit_scale", None) is not None:
+            return True
+    return False
+
+
+def split_backbone_and_head(
+    model: nn.Module,
+) -> Optional[tuple[Callable[[mx.array], mx.array], Callable[[mx.array], mx.array]]]:
+    """Return ``(backbone_fn, head_fn)`` for response-span-only vocab projection.
+
+    Handles standard ``mlx_lm`` causal LMs (``model.model`` + ``model.lm_head``
+    or tied ``embed_tokens.as_linear`` / ``embedding.as_linear``) as well as
+    nested text wrappers (``model.model.language_model``). Returns ``None`` if
+    the architecture uses unsupported post-head transforms (such as logit
+    soft-capping, logit scaling, or sharded vocab heads) or an unrecognized
+    layout so callers cleanly fall back to full ``model(inputs)``.
+    """
+    inner = getattr(model, "model", None)
+    if inner is None:
+        return None
+
+    backbone: Any = None
+    nested = getattr(inner, "language_model", None)
+    if nested is not None and callable(nested):
+        backbone = nested
+    elif callable(inner):
+        backbone = inner
+    else:
+        return None
+
+    # Require a hidden-state backbone (must have layers + embedding, never lm_head).
+    if hasattr(backbone, "lm_head") or not hasattr(backbone, "layers"):
+        return None
+    embed = getattr(backbone, "embed_tokens", None) or getattr(
+        backbone, "embedding", None
+    )
+    if embed is None:
+        return None
+    if _has_custom_logit_postproc(model, backbone):
+        return None
+
+    args = getattr(model, "args", None)
+    text_args = getattr(args, "text", None) if args is not None else None
+    tied = getattr(text_args, "tie_word_embeddings", None)
+    if tied is None and args is not None:
+        tied = getattr(args, "tie_word_embeddings", None)
+
+    head_fn: Optional[Callable[[mx.array], mx.array]] = None
+    if tied is True:
+        as_linear = getattr(embed, "as_linear", None)
+        if callable(as_linear):
+            head_fn = as_linear
+    else:
+        lm_head = getattr(model, "lm_head", None)
+        if callable(lm_head):
+            head_fn = lm_head
+        elif tied is not False:
+            as_linear = getattr(embed, "as_linear", None)
+            if callable(as_linear):
+                head_fn = as_linear
+
+    if head_fn is None:
+        return None
+    return backbone, head_fn
+
+
+def response_span_from_sequences(
+    sequences: Sequence[TokenizedSequence],
+) -> tuple[int, int]:
+    """Compute tight shifted ``(start, end)`` response span for a collated batch."""
+    if not sequences:
+        return (0, 0)
+    max_len = max(max(seq.total_len for seq in sequences), 2)
+    target_len = max_len - 1
+    starts = [max(0, seq.prompt_len - 1) for seq in sequences]
+    ends = [
+        max(s, min(seq.total_len - 1, target_len)) for seq, s in zip(sequences, starts)
+    ]
+    start = min(starts)
+    end = max(ends)
+    return (start, max(start, end))
+
+
 def sequence_logprobs(
     model: nn.Module,
     tokens: mx.array,
     response_mask: mx.array,
+    *,
+    response_span: Optional[tuple[int, int]] = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Compute response-masked float32 per-token, summed, and counted log-probs.
 
@@ -137,6 +236,11 @@ def sequence_logprobs(
         model: Causal LM returning logits of shape ``[B, L, V]``.
         tokens: ``[B, T]`` integer token IDs (``T >= 2``).
         response_mask: ``[B, T - 1]`` binary mask (1.0 on completion tokens, 0.0 else).
+        response_span: Optional ``(start, end)`` slice in shifted target coordinates
+            ``[0, T - 1]``. When provided and ``split_backbone_and_head(model)``
+            succeeds, only ``hidden[:, start:end, :]`` is projected through the
+            vocabulary head, avoiding full-sequence ``[B, T - 1, V]`` logits.
+            Falls back cleanly to full logits for unsupported models.
 
     Returns:
         ``(masked_token_logps, sum_logps, token_counts)``:
@@ -146,9 +250,51 @@ def sequence_logprobs(
     """
     inputs = tokens[:, :-1]
     targets = tokens[:, 1:].astype(mx.int32)
+    mask = response_mask.astype(mx.float32)
+    seq_len = int(inputs.shape[1])
+
+    if response_span is not None:
+        start, end = response_span
+        if start < 0 or end < start or end > seq_len:
+            raise ValueError(
+                f"Invalid response_span={response_span} for target length {seq_len}."
+            )
+        if start == end:
+            batch_size = int(inputs.shape[0])
+            return (
+                mx.zeros((batch_size, seq_len), dtype=mx.float32),
+                mx.zeros((batch_size,), dtype=mx.float32),
+                mx.zeros((batch_size,), dtype=mx.float32),
+            )
+
+        split = split_backbone_and_head(model)
+        if split is not None:
+            backbone_fn, head_fn = split
+            hidden = backbone_fn(inputs)
+            logits_span = head_fn(hidden[:, start:end, :])
+            span_logps = per_token_logprobs_from_logits(
+                logits_span, targets[:, start:end]
+            )
+            span_mask = mask[:, start:end]
+            masked_span = span_logps * span_mask
+            sum_logps = mx.sum(masked_span, axis=-1)
+            token_counts = mx.sum(span_mask, axis=-1)
+            if start > 0 or end < seq_len:
+                masked_logps = mx.pad(masked_span, [(0, 0), (start, seq_len - end)])
+            else:
+                masked_logps = masked_span
+            return masked_logps, sum_logps, token_counts
+
+        # Unsupported architecture fallback: full logits restricted to span.
+        if start > 0 or end < seq_len:
+            span_indicator = mx.pad(
+                mx.ones((1, end - start), dtype=mx.float32),
+                [(0, 0), (start, seq_len - end)],
+            )
+            mask = mask * span_indicator
+
     logits = model(inputs)
     token_logps = per_token_logprobs_from_logits(logits, targets)
-    mask = response_mask.astype(mx.float32)
     masked_logps = token_logps * mask
     sum_logps = mx.sum(masked_logps, axis=-1)
     token_counts = mx.sum(mask, axis=-1)
@@ -185,18 +331,28 @@ def precompute_ref_logprobs(
     def _run() -> None:
         for start in range(0, len(pairs), batch_size):
             chunk = pairs[start : start + batch_size]
+            chosen_seqs = [p.chosen for p in chunk]
             chosen_toks, chosen_mask = collate_sequences(
-                [p.chosen for p in chunk], pad_token_id=pad_token_id
+                chosen_seqs, pad_token_id=pad_token_id
             )
-            _, c_sum, c_cnt = sequence_logprobs(model, chosen_toks, chosen_mask)
+            _, c_sum, c_cnt = sequence_logprobs(
+                model,
+                chosen_toks,
+                chosen_mask,
+                response_span=response_span_from_sequences(chosen_seqs),
+            )
             c_val = mean_logprobs(c_sum, c_cnt) if length_normalize else c_sum
             mx.eval(c_val)
             c_list = [float(x) for x in c_val.tolist()]
 
-            rej_toks, rej_mask = collate_sequences(
-                [p.rejected for p in chunk], pad_token_id=pad_token_id
+            rej_seqs = [p.rejected for p in chunk]
+            rej_toks, rej_mask = collate_sequences(rej_seqs, pad_token_id=pad_token_id)
+            _, r_sum, r_cnt = sequence_logprobs(
+                model,
+                rej_toks,
+                rej_mask,
+                response_span=response_span_from_sequences(rej_seqs),
             )
-            _, r_sum, r_cnt = sequence_logprobs(model, rej_toks, rej_mask)
             r_val = mean_logprobs(r_sum, r_cnt) if length_normalize else r_sum
             mx.eval(r_val)
             r_list = [float(x) for x in r_val.tolist()]

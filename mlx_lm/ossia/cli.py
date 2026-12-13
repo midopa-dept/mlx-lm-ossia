@@ -28,6 +28,7 @@ from .grpo import (
 from .utils import (
     LoRAConfig,
     apply_lora,
+    apply_memory_guard,
     count_parameters,
     enable_grad_checkpoint,
     load_quantized_model,
@@ -103,10 +104,27 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
         help="Enable cache-aware gradient checkpointing",
     )
     p.add_argument("--no-grad-checkpoint", action="store_false", dest="grad_checkpoint")
+    p.add_argument(
+        "--cache-limit-gb",
+        type=float,
+        default=1.0,
+        help="Cap MLX buffer cache in GB (default: 1.0) and disable wired memory",
+    )
+    p.add_argument(
+        "--no-memory-guard",
+        action="store_true",
+        help="Disable MLX buffer cache and wired memory limits",
+    )
     p.add_argument("--seed", type=int, default=42)
 
 
+def _maybe_apply_memory_guard(args: argparse.Namespace) -> None:
+    if not getattr(args, "no_memory_guard", False):
+        apply_memory_guard(cache_limit_gb=args.cache_limit_gb, wired_limit_mb=0)
+
+
 def _cmd_dpo(args: argparse.Namespace) -> int:
+    _maybe_apply_memory_guard(args)
     bits = None if args.bits == 0 else args.bits
     model, tokenizer, _ = load_quantized_model(
         args.model, bits=bits, group_size=args.group_size_quant
@@ -158,6 +176,7 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
 
 
 def _cmd_simpo(args: argparse.Namespace) -> int:
+    _maybe_apply_memory_guard(args)
     bits = None if args.bits == 0 else args.bits
     model, tokenizer, _ = load_quantized_model(
         args.model, bits=bits, group_size=args.group_size_quant
@@ -209,6 +228,7 @@ def _cmd_simpo(args: argparse.Namespace) -> int:
 
 
 def _cmd_grpo(args: argparse.Namespace) -> int:
+    _maybe_apply_memory_guard(args)
     bits = None if args.bits == 0 else args.bits
     model, tokenizer, _ = load_quantized_model(
         args.model, bits=bits, group_size=args.group_size_quant
@@ -266,6 +286,7 @@ def _cmd_grpo(args: argparse.Namespace) -> int:
 
 def _cmd_smoke(args: argparse.Namespace) -> int:
     """Run offline end-to-end DPO, SimPO, GRPO, and adapter reload smoke tests."""
+    _maybe_apply_memory_guard(args)
     out_root = Path(args.output)
     out_root.mkdir(parents=True, exist_ok=True)
     bits = None if args.bits == 0 else args.bits

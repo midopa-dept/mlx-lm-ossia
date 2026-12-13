@@ -39,7 +39,12 @@ from ..models.cache import KVCache, make_prompt_cache
 from ..sample_utils import make_sampler
 from ..tuner.utils import disable_adapters
 from .data import _get_eos_id_set, encode_prompt
-from .logprobs import TokenizedSequence, collate_sequences, sequence_logprobs
+from .logprobs import (
+    TokenizedSequence,
+    collate_sequences,
+    response_span_from_sequences,
+    sequence_logprobs,
+)
 
 VerifierFn = Callable[[dict[str, Any], str], float]
 
@@ -508,7 +513,12 @@ def _compute_eval_token_logprobs(
         for start in range(0, len(sequences), micro_batch_size):
             sub = sequences[start : start + micro_batch_size]
             toks, mask = collate_sequences(sub, pad_token_id=pad_token_id)
-            masked_lp, _, _ = sequence_logprobs(model, toks, mask)
+            masked_lp, _, _ = sequence_logprobs(
+                model,
+                toks,
+                mask,
+                response_span=response_span_from_sequences(sub),
+            )
             mx.eval(masked_lp)
             chunks.append(masked_lp)
 
@@ -721,6 +731,7 @@ def train_grpo(
                     sub_toks, sub_mask = collate_sequences(
                         sub_seqs, pad_token_id=cfg.pad_token_id
                     )
+                    sub_span = response_span_from_sequences(sub_seqs)
                     sub_ref = (
                         ref_lp_chunks[chunk_idx] if ref_lp_chunks is not None else None
                     )
@@ -731,7 +742,9 @@ def train_grpo(
                     metrics_box: dict[str, mx.array] = {}
 
                     def loss_fn(m: nn.Module) -> mx.array:
-                        pi_lp, _, _ = sequence_logprobs(m, sub_toks, sub_mask)
+                        pi_lp, _, _ = sequence_logprobs(
+                            m, sub_toks, sub_mask, response_span=sub_span
+                        )
                         old_lp = (
                             sub_old if sub_old is not None else mx.stop_gradient(pi_lp)
                         )

@@ -36,6 +36,58 @@ def sanitize_model_path(model_path: str | Path) -> str:
     return raw
 
 
+def apply_memory_guard(
+    cache_limit_gb: Optional[float] = 1.0,
+    wired_limit_mb: Optional[int] = 0,
+) -> dict[str, Any]:
+    """Configure MLX allocator cache and wired-memory limits for unified memory.
+
+    Variable sequence lengths during post-training can grow MLX's allocator
+    buffer cache well beyond active tensor peak memory, inflating OS process
+    footprint on 16GB Apple Silicon systems. Capping the allocator cache (for
+    example ``1.0`` GB) and disabling explicit wired memory (``0`` MB) keeps
+    process footprint close to active memory.
+
+    Args:
+        cache_limit_gb: Maximum MLX buffer cache size in GB (base-10 ``1e9``
+            bytes). Pass ``None`` to leave unchanged; ``0`` disables caching.
+        wired_limit_mb: Maximum Metal wired memory in MB (``0`` disables
+            explicit wiring). Applied only when the active default device is
+            Metal GPU; pass ``None`` to leave unchanged.
+
+    Returns:
+        Dictionary summarizing the applied settings and previous limits.
+    """
+    applied: dict[str, Any] = {
+        "cache_limit_gb": cache_limit_gb,
+        "wired_limit_mb": wired_limit_mb,
+    }
+    if cache_limit_gb is not None:
+        if cache_limit_gb < 0:
+            raise ValueError(f"cache_limit_gb must be >= 0, got {cache_limit_gb}")
+        limit_bytes = int(cache_limit_gb * 1_000_000_000)
+        if hasattr(mx, "set_cache_limit"):
+            applied["prev_cache_limit_bytes"] = mx.set_cache_limit(limit_bytes)
+        applied["cache_limit_bytes"] = limit_bytes
+
+    if wired_limit_mb is not None:
+        if wired_limit_mb < 0:
+            raise ValueError(f"wired_limit_mb must be >= 0, got {wired_limit_mb}")
+        wired_bytes = int(wired_limit_mb) * 1_000_000
+        applied["wired_limit_bytes"] = wired_bytes
+        if (
+            hasattr(mx, "set_wired_limit")
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            applied["prev_wired_limit_bytes"] = mx.set_wired_limit(wired_bytes)
+            applied["wired_limit_applied"] = True
+        else:
+            applied["wired_limit_applied"] = False
+
+    return applied
+
+
 @dataclass(slots=True)
 class LoRAConfig:
     """Configuration for LoRA layers attached to a base model.
