@@ -1,9 +1,12 @@
 # Copyright © 2026 midopa-dept
 
-"""Exact float32 per-token log-probabilities via fused Metal cross-entropy.
+"""Float32 per-token log-probabilities, response-span projection, and ref caching.
 
 Uses ``-mx.fast.cross_entropy(logits, targets)`` directly so MLX never
-materializes a full ``[B, L, V]`` float32 ``log_softmax`` tensor.
+materializes a full ``[B, L, V]`` float32 ``log_softmax`` tensor. For verified
+plain causal LM architectures, ``sequence_logprobs(..., response_span=...)``
+projects only the batch completion span through the output head while falling
+back to full ``model(inputs)`` on all other architectures.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
@@ -21,10 +25,32 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
-from ..tuner.utils import _is_adapter_param_name, disable_adapters
+from ..tuner.utils import _is_adapter_param_name, _is_lora_adapter, disable_adapters
 
-_REF_CACHE_VERSION = 1
+_REF_CACHE_VERSION = 2
 _ADAPTER_LEAF_NAMES = ("lora_a", "lora_b")
+
+# Exact allowlisted (module, qualname) classes whose __call__ performs plain
+# backbone -> lm_head / tied embed_tokens.as_linear with no logit scaling,
+# soft-capping, vocabulary masking, or pre-head multipliers.
+_PLAIN_BACKBONE_HEAD_MODELS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("mlx_lm.models.llama.model", "Model"),
+        ("mlx_lm.models.qwen2.model", "Model"),
+        ("mlx_lm.models.qwen3.model", "Model"),
+        ("mlx_lm.models.qwen3_next.model", "Model"),
+    }
+)
+_PLAIN_NESTED_LM_MODELS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("mlx_lm.models.qwen3_5.model", "Model"),
+    }
+)
+_PLAIN_EMBEDDING_HEAD_MODELS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("mlx_lm.models.afm7.model", "Model"),
+    }
+)
 
 
 @dataclass(slots=True)
@@ -64,8 +90,13 @@ def build_response_mask(
       - ``inputs = tokens[:, :-1]``
       - ``targets = tokens[:, 1:]``
     Completion tokens occupy ``tokens[prompt_len : total_len]``, so in ``targets``
-    they occupy indices ``[prompt_len - 1, total_len - 1)``.
+    they occupy indices ``[max(0, prompt_len - 1), total_len - 1)``. Scoring the
+    first completion token requires at least 1 preceding prompt/BOS token.
     """
+    if prompt_len < 0:
+        raise ValueError(f"prompt_len must be >= 0, got {prompt_len}")
+    if total_len < 0:
+        raise ValueError(f"total_len must be >= 0, got {total_len}")
     padded_len = total_len if seq_len is None else seq_len
     if padded_len < 2:
         return []
@@ -102,6 +133,8 @@ def collate_sequences(
     masks: list[list[float]] = []
 
     for seq in sequences:
+        if seq.prompt_len < 0:
+            raise ValueError(f"prompt_len must be >= 0, got {seq.prompt_len}")
         toks = list(seq.tokens)
         if len(toks) < max_len:
             toks.extend([pad_token_id] * (max_len - len(toks)))
@@ -124,7 +157,7 @@ def per_token_logprobs_from_logits(
     logits: mx.array,
     targets: mx.array,
 ) -> mx.array:
-    """Compute exact float32 per-token log-probs without ``[B, L, V]`` log_softmax.
+    """Compute float32 per-token log-probs without ``[B, L, V]`` log_softmax.
 
     Args:
         logits: ``[..., V]`` unnormalized model logits.
@@ -136,101 +169,87 @@ def per_token_logprobs_from_logits(
     return -mx.fast.cross_entropy(logits, targets.astype(mx.int32))
 
 
-def _has_custom_logit_postproc(model: nn.Module, backbone: nn.Module) -> bool:
-    if getattr(model, "sharding_group", None) is not None:
-        return True
-    if getattr(model, "final_logit_softcapping", None) is not None:
-        return True
-    for obj in (
-        getattr(model, "args", None),
-        getattr(getattr(model, "args", None), "text", None),
-        getattr(backbone, "args", None),
-    ):
-        if obj is None:
-            continue
-        if getattr(obj, "final_logit_softcapping", None) is not None:
-            return True
-        if getattr(obj, "logit_scale", None) is not None:
-            return True
-    return False
-
-
 def split_backbone_and_head(
     model: nn.Module,
 ) -> Optional[tuple[Callable[[mx.array], mx.array], Callable[[mx.array], mx.array]]]:
-    """Return ``(backbone_fn, head_fn)`` for response-span-only vocab projection.
+    """Return ``(backbone_fn, head_fn)`` for explicitly allowlisted architectures.
 
-    Handles standard ``mlx_lm`` causal LMs (``model.model`` + ``model.lm_head``
-    or tied ``embed_tokens.as_linear`` / ``embedding.as_linear``) as well as
-    nested text wrappers (``model.model.language_model``). Returns ``None`` if
-    the architecture uses unsupported post-head transforms (such as logit
-    soft-capping, logit scaling, or sharded vocab heads) or an unrecognized
-    layout so callers cleanly fall back to full ``model(inputs)``.
+    Uses exact class matching (never subclass or structural duck-typing) against
+    verified plain causal LMs whose ``__call__`` performs only
+    ``head(backbone(inputs))`` with no logit scaling, soft-capping, dummy-vocab
+    masking, pre-head width scaling, or vocab sharding. Returns ``None`` for all
+    other models so callers fall back safely to full ``model(inputs)``.
     """
-    inner = getattr(model, "model", None)
-    if inner is None:
+    cls_key = (type(model).__module__, type(model).__qualname__)
+
+    if cls_key in _PLAIN_BACKBONE_HEAD_MODELS:
+        if getattr(model, "sharding_group", None) is not None:
+            return None
+        backbone = getattr(model, "model", None)
+        args = getattr(model, "args", None)
+        if backbone is None or args is None:
+            return None
+        if getattr(args, "tie_word_embeddings", False):
+            head_fn = getattr(
+                getattr(backbone, "embed_tokens", None), "as_linear", None
+            )
+        else:
+            head_fn = getattr(model, "lm_head", None)
+        if callable(backbone) and callable(head_fn):
+            return backbone, head_fn
         return None
 
-    backbone: Any = None
-    nested = getattr(inner, "language_model", None)
-    if nested is not None and callable(nested):
-        backbone = nested
-    elif callable(inner):
-        backbone = inner
-    else:
+    if cls_key in _PLAIN_NESTED_LM_MODELS:
+        if getattr(model, "sharding_group", None) is not None:
+            return None
+        inner = getattr(model, "model", None)
+        backbone = getattr(inner, "language_model", None)
+        text_args = getattr(getattr(model, "args", None), "text", None)
+        if backbone is None or text_args is None:
+            return None
+        if getattr(text_args, "tie_word_embeddings", False):
+            head_fn = getattr(
+                getattr(backbone, "embed_tokens", None), "as_linear", None
+            )
+        else:
+            head_fn = getattr(model, "lm_head", None)
+        if callable(backbone) and callable(head_fn):
+            return backbone, head_fn
         return None
 
-    # Require a hidden-state backbone (must have layers + embedding, never lm_head).
-    if hasattr(backbone, "lm_head") or not hasattr(backbone, "layers"):
-        return None
-    embed = getattr(backbone, "embed_tokens", None) or getattr(
-        backbone, "embedding", None
-    )
-    if embed is None:
-        return None
-    if _has_custom_logit_postproc(model, backbone):
+    if cls_key in _PLAIN_EMBEDDING_HEAD_MODELS:
+        backbone = getattr(model, "model", None)
+        head_fn = getattr(getattr(backbone, "embedding", None), "as_linear", None)
+        if callable(backbone) and callable(head_fn):
+            return backbone, head_fn
         return None
 
-    args = getattr(model, "args", None)
-    text_args = getattr(args, "text", None) if args is not None else None
-    tied = getattr(text_args, "tie_word_embeddings", None)
-    if tied is None and args is not None:
-        tied = getattr(args, "tie_word_embeddings", None)
-
-    head_fn: Optional[Callable[[mx.array], mx.array]] = None
-    if tied is True:
-        as_linear = getattr(embed, "as_linear", None)
-        if callable(as_linear):
-            head_fn = as_linear
-    else:
-        lm_head = getattr(model, "lm_head", None)
-        if callable(lm_head):
-            head_fn = lm_head
-        elif tied is not False:
-            as_linear = getattr(embed, "as_linear", None)
-            if callable(as_linear):
-                head_fn = as_linear
-
-    if head_fn is None:
-        return None
-    return backbone, head_fn
+    return None
 
 
 def response_span_from_sequences(
     sequences: Sequence[TokenizedSequence],
 ) -> tuple[int, int]:
-    """Compute tight shifted ``(start, end)`` response span for a collated batch."""
+    """Compute tight shifted ``(start, end)`` response span for a collated batch.
+
+    Ignores rows with zero completion tokens so empty completions do not widen
+    the projected span unnecessarily.
+    """
     if not sequences:
         return (0, 0)
     max_len = max(max(seq.total_len for seq in sequences), 2)
     target_len = max_len - 1
-    starts = [max(0, seq.prompt_len - 1) for seq in sequences]
-    ends = [
-        max(s, min(seq.total_len - 1, target_len)) for seq, s in zip(sequences, starts)
-    ]
-    start = min(starts)
-    end = max(ends)
-    return (start, max(start, end))
+    starts: list[int] = []
+    ends: list[int] = []
+    for seq in sequences:
+        s = max(0, seq.prompt_len - 1)
+        e = max(s, min(seq.total_len - 1, target_len))
+        if e > s:
+            starts.append(s)
+            ends.append(e)
+    if not starts:
+        return (0, 0)
+    return (min(starts), max(ends))
 
 
 def sequence_logprobs(
@@ -248,9 +267,9 @@ def sequence_logprobs(
         response_mask: ``[B, T - 1]`` binary mask (1.0 on completion tokens, 0.0 else).
         response_span: Optional ``(start, end)`` slice in shifted target coordinates
             ``[0, T - 1]``. When provided and ``split_backbone_and_head(model)``
-            succeeds, only ``hidden[:, start:end, :]`` is projected through the
-            vocabulary head, avoiding full-sequence ``[B, T - 1, V]`` logits.
-            Falls back cleanly to full logits for unsupported models.
+            returns a verified pair, only ``hidden[:, start:end, :]`` is
+            projected through the output head. Falls back cleanly to full
+            ``model(inputs)`` on all other architectures.
 
     Returns:
         ``(masked_token_logps, sum_logps, token_counts)``:
@@ -258,6 +277,10 @@ def sequence_logprobs(
           - ``sum_logps``: ``[B]`` float32
           - ``token_counts``: ``[B]`` float32
     """
+    if tokens.ndim != 2 or int(tokens.shape[1]) < 2:
+        raise ValueError(
+            f"tokens must have shape [B, T] with T >= 2, got {tuple(tokens.shape)}."
+        )
     inputs = tokens[:, :-1]
     targets = tokens[:, 1:].astype(mx.int32)
     mask = response_mask.astype(mx.float32)
@@ -286,16 +309,17 @@ def sequence_logprobs(
                 logits_span, targets[:, start:end]
             )
             span_mask = mask[:, start:end]
-            masked_span = span_logps * span_mask
+            active_span = span_mask > 0.0
+            masked_span = mx.where(active_span, span_logps * span_mask, 0.0)
             sum_logps = mx.sum(masked_span, axis=-1)
-            token_counts = mx.sum(span_mask, axis=-1)
+            token_counts = mx.sum(mx.where(active_span, span_mask, 0.0), axis=-1)
             if start > 0 or end < seq_len:
                 masked_logps = mx.pad(masked_span, [(0, 0), (start, seq_len - end)])
             else:
                 masked_logps = masked_span
             return masked_logps, sum_logps, token_counts
 
-        # Unsupported architecture fallback: full logits restricted to span.
+        # Non-allowlisted architecture fallback: full logits restricted to span.
         if start > 0 or end < seq_len:
             span_indicator = mx.pad(
                 mx.ones((1, end - start), dtype=mx.float32),
@@ -305,9 +329,10 @@ def sequence_logprobs(
 
     logits = model(inputs)
     token_logps = per_token_logprobs_from_logits(logits, targets)
-    masked_logps = token_logps * mask
+    active = mask > 0.0
+    masked_logps = mx.where(active, token_logps * mask, 0.0)
     sum_logps = mx.sum(masked_logps, axis=-1)
-    token_counts = mx.sum(mask, axis=-1)
+    token_counts = mx.sum(mx.where(active, mask, 0.0), axis=-1)
     return masked_logps, sum_logps, token_counts
 
 
@@ -316,21 +341,118 @@ def mean_logprobs(sum_logps: mx.array, token_counts: mx.array) -> mx.array:
     return sum_logps / mx.maximum(token_counts, 1.0)
 
 
-def _auto_model_fingerprint(model: nn.Module, *, disable_lora: bool) -> str:
-    """Build a lightweight deterministic fingerprint for reference logprob caching."""
+def _array_content_bytes(arr: mx.array) -> bytes:
+    mx.eval(arr)
+    view = arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+    mx.eval(view)
+    return np.array(view, copy=False).tobytes()
+
+
+def _lora_dropout_prob(module: nn.Module) -> float:
+    dropout = getattr(module, "dropout", None)
+    if dropout is None:
+        return 0.0
+    if hasattr(dropout, "p"):
+        return float(dropout.p)
+    if hasattr(dropout, "_p_1"):
+        return float(1.0 - dropout._p_1)
+    return 0.0
+
+
+def _serialize_config_obj(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, (list, tuple)):
+        return [_serialize_config_obj(v) for v in obj]
+    if isinstance(obj, dict):
+        return {str(k): _serialize_config_obj(v) for k, v in sorted(obj.items())}
+    if hasattr(obj, "__dict__"):
+        return {
+            str(k): _serialize_config_obj(v)
+            for k, v in sorted(vars(obj).items())
+            if not str(k).startswith("_")
+        }
+    return repr(obj)
+
+
+def compute_base_model_digest(model: nn.Module) -> str:
+    """Compute a SHA-256 content digest over base config, quantization, and weights."""
     h = hashlib.sha256()
-    h.update(type(model).__qualname__.encode("utf-8"))
-    h.update(f"|disable_lora={int(disable_lora)}".encode("utf-8"))
+    cls_id = f"{type(model).__module__}.{type(model).__qualname__}"
+    h.update(f"base_v{_REF_CACHE_VERSION}|{cls_id}".encode("utf-8"))
+    model_args = getattr(model, "args", None)
+    if model_args is not None:
+        args_json = json.dumps(_serialize_config_obj(model_args), sort_keys=True)
+        h.update(b"|args:")
+        h.update(args_json.encode("utf-8"))
+    for mod_name, module in sorted(model.named_modules(), key=lambda kv: kv[0]):
+        if isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+            q_bits = getattr(module, "bits", None)
+            q_group = getattr(module, "group_size", None)
+            q_mode = getattr(module, "mode", None)
+            h.update(
+                f"|quant:{mod_name}:{type(module).__qualname__}:"
+                f"bits={q_bits}:gs={q_group}:mode={q_mode}".encode("utf-8")
+            )
     flat_params = sorted(tree_flatten(model.parameters()), key=lambda kv: kv[0])
     for name, arr in flat_params:
-        h.update(f"|{name}:{tuple(arr.shape)}:{arr.dtype}".encode("utf-8"))
-        if not disable_lora and _is_adapter_param_name(name, _ADAPTER_LEAF_NAMES):
-            mx.eval(arr)
-            np_arr = np.array(
-                arr.astype(mx.float32) if arr.dtype == mx.bfloat16 else arr,
-                copy=False,
-            )
-            h.update(np_arr.tobytes())
+        if _is_adapter_param_name(name, _ADAPTER_LEAF_NAMES):
+            continue
+        h.update(f"|{name}:{tuple(arr.shape)}:{arr.dtype}:".encode("utf-8"))
+        h.update(_array_content_bytes(arr))
+    return h.hexdigest()
+
+
+def compute_model_ref_fingerprint(
+    model: nn.Module,
+    *,
+    disable_lora: bool,
+    eval_mode: bool = True,
+    extra_fingerprint: Optional[str] = None,
+) -> str:
+    """Build a strong content digest binding base weights, active adapters, and mode.
+
+    Always hashes base model parameter bytes, scoring path, reference mode
+    (``disable_lora`` / ``eval_mode``), and—when ``disable_lora=False``—all
+    active LoRA tensor bytes, effective ``scale`` values, and dropout rates.
+    Any ``extra_fingerprint`` supplied by the caller is combined with (never
+    replaces) this digest.
+    """
+    h = hashlib.sha256()
+    uses_split = split_backbone_and_head(model) is not None
+    header = json.dumps(
+        {
+            "version": _REF_CACHE_VERSION,
+            "model_class": f"{type(model).__module__}.{type(model).__qualname__}",
+            "base_digest": compute_base_model_digest(model),
+            "disable_lora": bool(disable_lora),
+            "eval_mode": bool(eval_mode),
+            "uses_span_split": bool(uses_split),
+            "extra_fingerprint": extra_fingerprint or "",
+        },
+        sort_keys=True,
+    )
+    h.update(header.encode("utf-8"))
+
+    if not disable_lora:
+        flat_params = sorted(tree_flatten(model.parameters()), key=lambda kv: kv[0])
+        for name, arr in flat_params:
+            if _is_adapter_param_name(name, _ADAPTER_LEAF_NAMES):
+                h.update(
+                    f"|lora_param:{name}:{tuple(arr.shape)}:{arr.dtype}:".encode(
+                        "utf-8"
+                    )
+                )
+                h.update(_array_content_bytes(arr))
+        for mod_name, module in sorted(model.named_modules(), key=lambda kv: kv[0]):
+            if _is_lora_adapter(module):
+                scale_val = float(getattr(module, "scale", 0.0))
+                drop_p = _lora_dropout_prob(module)
+                h.update(
+                    f"|lora_mod:{mod_name}:{type(module).__qualname__}:"
+                    f"scale={scale_val!r}:drop={drop_p!r}".encode("utf-8")
+                )
+
     return h.hexdigest()
 
 
@@ -340,6 +462,7 @@ def compute_ref_cache_hash(
     length_normalize: bool = False,
     disable_lora: bool = True,
     pad_token_id: int = 0,
+    eval_mode: bool = True,
     model_fingerprint: Optional[str] = None,
 ) -> str:
     """Compute a deterministic SHA-256 hash over preference pairs and ref settings."""
@@ -350,6 +473,7 @@ def compute_ref_cache_hash(
             "num_pairs": len(pairs),
             "length_normalize": bool(length_normalize),
             "disable_lora": bool(disable_lora),
+            "eval_mode": bool(eval_mode),
             "pad_token_id": int(pad_token_id),
             "model_fingerprint": model_fingerprint or "",
         },
@@ -371,6 +495,23 @@ def compute_ref_cache_hash(
     return h.hexdigest()
 
 
+def _ref_payload_digest(entries: Sequence[Sequence[float]]) -> str:
+    canonical = json.dumps(
+        [[float(rc), float(rr)] for rc, rr in entries],
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_strict_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def save_ref_logprobs_cache(
     cache_path: str | Path,
     ref_logps: Sequence[tuple[float, float]],
@@ -378,23 +519,50 @@ def save_ref_logprobs_cache(
     cache_hash: str,
     length_normalize: bool = False,
     disable_lora: bool = True,
+    eval_mode: bool = True,
 ) -> Path:
-    """Atomically persist hash-tagged reference log-probabilities to JSON."""
+    """Atomically persist hash- and payload-digest-verified ref logprobs to JSON."""
+    entries: list[list[float]] = []
+    for idx, (rc, rr) in enumerate(ref_logps):
+        if not (_is_strict_finite_number(rc) and _is_strict_finite_number(rr)):
+            raise ValueError(
+                f"Refusing to cache non-finite reference logprob at index {idx}: "
+                f"({rc!r}, {rr!r})."
+            )
+        entries.append([float(rc), float(rr)])
+
     path = Path(cache_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": _REF_CACHE_VERSION,
         "cache_hash": cache_hash,
-        "num_pairs": len(ref_logps),
+        "payload_sha256": _ref_payload_digest(entries),
+        "num_pairs": len(entries),
         "length_normalize": bool(length_normalize),
         "disable_lora": bool(disable_lora),
-        "ref_logprobs": [[float(rc), float(rr)] for rc, rr in ref_logps],
+        "eval_mode": bool(eval_mode),
+        "ref_logprobs": entries,
     }
-    tmp_path = path.with_name(f".{path.name}.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, path)
+    encoded = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_name = tmp.name
+            tmp.write(encoded)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
     return path
 
 
@@ -403,46 +571,83 @@ def load_ref_logprobs_cache(
     *,
     expected_hash: str,
     expected_count: int,
+    expected_length_normalize: Optional[bool] = None,
+    expected_disable_lora: Optional[bool] = None,
+    expected_eval_mode: Optional[bool] = None,
     strict: bool = True,
 ) -> Optional[list[tuple[float, float]]]:
-    """Load and hash-verify cached reference log-probabilities.
+    """Load and strictly verify cached reference log-probabilities.
 
-    When ``strict=True``, raises ``ValueError`` on version, hash, count, or
-    finiteness mismatches so stale caches are never silently reused. When
-    ``strict=False``, returns ``None`` on mismatch.
+    Verifies JSON object structure, schema version, ``cache_hash``, metadata
+    consistency, finite strict numeric types (rejecting booleans and strings),
+    and ``payload_sha256``. Raises ``ValueError`` on mismatch/corruption when
+    ``strict=True``; returns ``None`` when ``strict=False``. Never swallows
+    filesystem ``OSError`` failures.
     """
     path = Path(cache_path)
     if not path.is_file():
         return None
-    with open(path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
 
     def _mismatch(msg: str) -> Optional[list[tuple[float, float]]]:
         if strict:
             raise ValueError(f"Invalid ref logprob cache '{path}': {msg}")
         return None
 
-    if not isinstance(payload, dict) or payload.get("version") != _REF_CACHE_VERSION:
+    with open(path, "r", encoding="utf-8") as f:
+        try:
+            payload = json.load(f)
+        except json.JSONDecodeError as exc:
+            return _mismatch(f"malformed JSON ({exc})")
+
+    if not isinstance(payload, dict):
+        return _mismatch(f"expected JSON object, got {type(payload).__name__}")
+    if payload.get("version") != _REF_CACHE_VERSION:
         return _mismatch(f"unsupported version {payload.get('version')!r}")
     if payload.get("cache_hash") != expected_hash:
         return _mismatch(
             f"hash mismatch (expected {expected_hash[:12]}, "
             f"got {str(payload.get('cache_hash'))[:12]})"
         )
+    if payload.get("num_pairs") != expected_count:
+        return _mismatch(
+            f"header num_pairs mismatch (expected {expected_count}, "
+            f"got {payload.get('num_pairs')!r})"
+        )
+    if expected_length_normalize is not None and payload.get(
+        "length_normalize"
+    ) is not bool(expected_length_normalize):
+        return _mismatch("length_normalize metadata mismatch")
+    if expected_disable_lora is not None and payload.get("disable_lora") is not bool(
+        expected_disable_lora
+    ):
+        return _mismatch("disable_lora metadata mismatch")
+    if expected_eval_mode is not None and payload.get("eval_mode") is not bool(
+        expected_eval_mode
+    ):
+        return _mismatch("eval_mode metadata mismatch")
+
     entries = payload.get("ref_logprobs")
     if not isinstance(entries, list) or len(entries) != expected_count:
         return _mismatch(
             f"pair count mismatch (expected {expected_count}, "
             f"got {len(entries) if isinstance(entries, list) else type(entries).__name__})"
         )
+
     out: list[tuple[float, float]] = []
     for idx, item in enumerate(entries):
         if not isinstance(item, list) or len(item) != 2:
             return _mismatch(f"malformed entry at index {idx}")
-        rc, rr = float(item[0]), float(item[1])
-        if not (math.isfinite(rc) and math.isfinite(rr)):
-            return _mismatch(f"non-finite value at index {idx}")
-        out.append((rc, rr))
+        if not (
+            _is_strict_finite_number(item[0]) and _is_strict_finite_number(item[1])
+        ):
+            return _mismatch(f"invalid or non-finite numeric entry at index {idx}")
+        out.append((float(item[0]), float(item[1])))
+
+    stored_digest = payload.get("payload_sha256")
+    computed_digest = _ref_payload_digest(out)
+    if not isinstance(stored_digest, str) or stored_digest != computed_digest:
+        return _mismatch("payload_sha256 mismatch (corrupted or modified scores)")
+
     return out
 
 
@@ -465,30 +670,44 @@ def precompute_ref_logprobs(
     memory overhead during training and halving per-step forward compute. Set
     ``disable_lora=False`` when an already-loaded SFT adapter serves as ``pi_ref``.
 
-    When ``cache_path`` is provided, checks for a hash-verified cache on disk
-    before running forward passes and atomically writes newly computed values.
+    When ``cache_path`` is provided, checks for a version-2 hash- and
+    payload-digest-verified cache bound to base weights, active adapters, scales,
+    mode, and tokenized pairs before running forward passes. Refuses to cache
+    stochastic passes (``eval_mode=False`` with nonzero LoRA dropout).
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
 
     cache_hash: Optional[str] = None
     if cache_path is not None:
-        fp = (
-            model_fingerprint
-            if model_fingerprint is not None
-            else _auto_model_fingerprint(model, disable_lora=disable_lora)
+        if not eval_mode and not disable_lora:
+            for mod_name, module in model.named_modules():
+                if _is_lora_adapter(module) and _lora_dropout_prob(module) > 0.0:
+                    raise ValueError(
+                        f"Cannot cache ref logprobs deterministically with "
+                        f"eval_mode=False and nonzero dropout on '{mod_name}'."
+                    )
+        fp = compute_model_ref_fingerprint(
+            model,
+            disable_lora=disable_lora,
+            eval_mode=eval_mode,
+            extra_fingerprint=model_fingerprint,
         )
         cache_hash = compute_ref_cache_hash(
             pairs,
             length_normalize=length_normalize,
             disable_lora=disable_lora,
             pad_token_id=pad_token_id,
+            eval_mode=eval_mode,
             model_fingerprint=fp,
         )
         cached = load_ref_logprobs_cache(
             cache_path,
             expected_hash=cache_hash,
             expected_count=len(pairs),
+            expected_length_normalize=length_normalize,
+            expected_disable_lora=disable_lora,
+            expected_eval_mode=eval_mode,
             strict=not recompute_on_mismatch,
         )
         if cached is not None:
@@ -530,7 +749,12 @@ def precompute_ref_logprobs(
             mx.eval(r_val)
             r_list = [float(x) for x in r_val.tolist()]
 
-            for cl, rl in zip(c_list, r_list):
+            for offset, (cl, rl) in enumerate(zip(c_list, r_list)):
+                if not (math.isfinite(cl) and math.isfinite(rl)):
+                    raise ValueError(
+                        f"Non-finite reference logprob computed at pair "
+                        f"{start + offset}: chosen={cl!r}, rejected={rl!r}."
+                    )
                 results.append((cl, rl))
             mx.clear_cache()
 
@@ -551,6 +775,7 @@ def precompute_ref_logprobs(
             cache_hash=cache_hash,
             length_normalize=length_normalize,
             disable_lora=disable_lora,
+            eval_mode=eval_mode,
         )
 
     return results
@@ -566,12 +791,19 @@ def attach_ref_logprobs(
         raise ValueError(
             f"Length mismatch: {len(pair_list)} pairs vs {len(ref_logps)} ref_logps."
         )
-    return [
-        PreferencePair(
-            chosen=p.chosen,
-            rejected=p.rejected,
-            ref_chosen_logp=float(rc),
-            ref_rejected_logp=float(rr),
+    out: list[PreferencePair] = []
+    for idx, (p, (rc, rr)) in enumerate(zip(pair_list, ref_logps)):
+        frc, frr = float(rc), float(rr)
+        if not (math.isfinite(frc) and math.isfinite(frr)):
+            raise ValueError(
+                f"Non-finite reference logprob at index {idx}: ({rc!r}, {rr!r})."
+            )
+        out.append(
+            PreferencePair(
+                chosen=p.chosen,
+                rejected=p.rejected,
+                ref_chosen_logp=frc,
+                ref_rejected_logp=frr,
+            )
         )
-        for p, (rc, rr) in zip(pair_list, ref_logps)
-    ]
+    return out
