@@ -209,6 +209,7 @@ def _resolve_generation_dir(
     latest_path = root / _LATEST_FILENAME
     direct_state_path = root / _STATE_FILENAME
 
+    latest_step: Optional[int] = None
     if latest_path.exists() or latest_path.is_symlink():
         if latest_path.is_symlink() or not latest_path.is_file():
             raise ValueError(
@@ -217,7 +218,7 @@ def _resolve_generation_dir(
         with open(latest_path, "r", encoding="utf-8") as f:
             try:
                 latest_raw = json.load(f)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
                 raise ValueError(
                     f"Malformed checkpoint pointer JSON in {latest_path}: {exc}"
                 ) from exc
@@ -230,6 +231,7 @@ def _resolve_generation_dir(
                 f"Unsupported checkpoint pointer version {latest_raw.get('version')!r} "
                 f"in {latest_path} (expected {_CHECKPOINT_VERSION})."
             )
+        latest_step = _validate_nonneg_int(latest_raw.get("step"), "LATEST.step")
         gen_name = _validate_generation_name(latest_raw.get("generation"))
         gen_dir = root / gen_name
         if gen_dir.is_symlink() or not gen_dir.is_dir():
@@ -265,7 +267,7 @@ def _resolve_generation_dir(
     with open(state_path, "r", encoding="utf-8") as f:
         try:
             raw = json.load(f)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             raise ValueError(
                 f"Malformed checkpoint state JSON in {state_path}: {exc}"
             ) from exc
@@ -281,6 +283,10 @@ def _resolve_generation_dir(
         raise ValueError(
             f"Checkpoint state generation mismatch: expected '{gen_name}', "
             f"got {raw.get('generation')!r}."
+        )
+    if latest_step is not None and raw.get("step") != latest_step:
+        raise ValueError(
+            f"Checkpoint pointer step ({latest_step}) != state step ({raw.get('step')!r})."
         )
     return gen_dir, gen_name, raw
 
@@ -379,6 +385,18 @@ def save_checkpoint(
                 "Refusing to save checkpoint: optimizer state keys do not match "
                 "trainable model parameters."
             )
+        for name, expected_arr in expected_opt.items():
+            arr = opt_flat[name]
+            if tuple(arr.shape) != tuple(expected_arr.shape):
+                raise ValueError(
+                    f"Refusing to save checkpoint: optimizer tensor '{name}' shape "
+                    f"mismatch (expected {tuple(expected_arr.shape)}, got {tuple(arr.shape)})."
+                )
+            if arr.dtype != expected_arr.dtype:
+                raise ValueError(
+                    f"Refusing to save checkpoint: optimizer tensor '{name}' dtype "
+                    f"mismatch (expected {expected_arr.dtype}, got {arr.dtype})."
+                )
         mx.eval(opt_flat)
         _assert_all_finite(opt_flat, "optimizer")
         if "step" not in opt_flat:
@@ -386,10 +404,19 @@ def save_checkpoint(
                 "Refusing to save checkpoint: optimizer state is missing 'step'."
             )
         opt_step = int(opt_flat["step"].item())
-        if state.step > 0 and opt_step != state.step:
+        if opt_step != state.step:
             raise ValueError(
                 f"Refusing to save checkpoint: optimizer step ({opt_step}) != "
                 f"trainer step ({state.step})."
+            )
+    elif isinstance(optimizer.state, dict) and "step" in optimizer.state:
+        raw_step_arr = optimizer.state["step"]
+        mx.eval(raw_step_arr)
+        raw_step = int(raw_step_arr.item())
+        if raw_step != state.step:
+            raise ValueError(
+                f"Refusing to save checkpoint: uninitialized optimizer step "
+                f"({raw_step}) != trainer step ({state.step})."
             )
 
     mlx_rng_state = capture_mlx_rng_state()
@@ -708,7 +735,15 @@ def load_checkpoint(
         optimizer.init(model.trainable_parameters())
         mx.eval(model.trainable_parameters(), optimizer.state)
     else:
-        mx.eval(model.trainable_parameters())
+        # Reset optimizer state on a step-0 snapshot so stale moments never survive.
+        reset_scalars = {
+            k: v
+            for k, v in optimizer.state.items()
+            if isinstance(v, mx.array) and k != "step"
+        }
+        reset_scalars["step"] = mx.array(0, dtype=mx.uint64)
+        optimizer.state = reset_scalars
+        mx.eval(model.trainable_parameters(), optimizer.state)
 
     if restore_rng and rng_state is not None:
         restore_mlx_rng_state(rng_state)

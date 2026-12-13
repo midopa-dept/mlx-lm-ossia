@@ -785,6 +785,62 @@ class TestOssiaDPOAndSimPO(unittest.TestCase):
             self.assertEqual(k1, k2)
             self.assertLess(float(mx.max(mx.abs(v1 - v2)).item()), 1e-5, k1)
 
+    def test_grad_checkpoint_with_nonzero_dropout_fails_closed(self):
+        # R2-5 (C4): mx.checkpoint recomputes forwards without capturing an RNG key,
+        # so grad_checkpoint + nonzero dropout MUST fail closed in both split & joint modes.
+        pairs = _make_pairs()[:2]
+        c_toks, c_mask = collate_sequences([p.chosen for p in pairs])
+        r_toks, r_mask = collate_sequences([p.rejected for p in pairs])
+        ref_w = mx.array([-10.5, -8.2], dtype=mx.float32)
+        ref_l = mx.array([-12.1, -9.0], dtype=mx.float32)
+
+        # Case A: LoRA dropout + grad_checkpoint
+        m_lora = _make_tiny_llama(seed=240)
+        apply_lora(m_lora, LoRAConfig(rank=4, scale=2.0, dropout=0.2, num_layers=-1))
+        self._enable_grad_checkpoint_with_cleanup(m_lora)
+        m_lora.train()
+
+        with self.assertRaises(ValueError):
+            dpo_step_grads_split(m_lora, c_toks, c_mask, r_toks, r_mask, ref_w, ref_l)
+        with self.assertRaises(ValueError):
+            dpo_step_grads_joint(m_lora, c_toks, c_mask, r_toks, r_mask, ref_w, ref_l)
+        with self.assertRaises(ValueError):
+            simpo_step_grads_split(m_lora, c_toks, c_mask, r_toks, r_mask)
+        with self.assertRaises(ValueError):
+            simpo_step_grads_joint(m_lora, c_toks, c_mask, r_toks, r_mask)
+        with self.assertRaises(ValueError):
+            train_dpo(m_lora, pairs, DPOConfig(split_backward=True, epochs=1))
+        with self.assertRaises(ValueError):
+            train_dpo(m_lora, pairs, DPOConfig(split_backward=False, epochs=1))
+        with self.assertRaises(ValueError):
+            train_simpo(m_lora, pairs, SimPOConfig(split_backward=True, epochs=1))
+        with self.assertRaises(ValueError):
+            train_simpo(m_lora, pairs, SimPOConfig(split_backward=False, epochs=1))
+
+        # Case B: Standalone nn.Dropout + grad_checkpoint (even when LoRA dropout=0.0!)
+        class WrapperWithDropout(nn.Module):
+            def __init__(self, base: llama.Model):
+                super().__init__()
+                self.base = base
+                self.extra_drop = nn.Dropout(0.15)
+
+            def __call__(self, inputs: mx.array) -> mx.array:
+                return self.extra_drop(self.base(inputs))
+
+        m_base = _make_tiny_llama(seed=241)
+        apply_lora(m_base, LoRAConfig(rank=4, scale=2.0, dropout=0.0, num_layers=-1))
+        self._enable_grad_checkpoint_with_cleanup(m_base)
+        wrapped = WrapperWithDropout(m_base)
+        wrapped.train()
+        with self.assertRaises(ValueError):
+            dpo_step_grads_split(wrapped, c_toks, c_mask, r_toks, r_mask, ref_w, ref_l)
+        with self.assertRaises(ValueError):
+            dpo_step_grads_joint(wrapped, c_toks, c_mask, r_toks, r_mask, ref_w, ref_l)
+        with self.assertRaises(ValueError):
+            simpo_step_grads_split(wrapped, c_toks, c_mask, r_toks, r_mask)
+        with self.assertRaises(ValueError):
+            simpo_step_grads_joint(wrapped, c_toks, c_mask, r_toks, r_mask)
+
 
 if __name__ == "__main__":
     unittest.main()

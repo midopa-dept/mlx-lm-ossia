@@ -45,7 +45,7 @@ Dataset format (`prefs.jsonl`):
 {"messages": [{"role": "user", "content": "Compute 17 + 25."}], "chosen": "42", "rejected": "41"}
 ```
 
-Run offline DPO (or DPO+NLL / RPO with `--rpo-alpha > 0`, v2 content-hashed
+Run offline DPO (or DPO+NLL / RPO with `--rpo-alpha > 0`, v3 content-hashed
 reference caching, and immutable-generation resumable checkpoints):
 
 ```bash
@@ -211,10 +211,10 @@ post-training formulations aimed at 16 GiB unified memory:
    returns float32 `log P(target | prefix)` without materializing a full
    `[B, L, V]` float32 `log_softmax` tensor, and guards masked positions via
    `mx.where` to avoid `0 * (-inf) = NaN` on masked-vocabulary architectures.
-   On Metal GPU and float32 CPU, `mx.fast.cross_entropy` matches float32
-   `log_softmax` within `1e-5`; on CPU with `float16`/`bfloat16` inputs it
-   accumulates in reduced precision, so numerical accuracy should be verified
-   on the target backend.
+   Unit tests verify parity against float32 `log_softmax` within a `1e-5`
+   tolerance on Metal GPU and float32 CPU, while reduced-precision CPU
+   (`float16`/`bfloat16`) accumulates in reduced precision; numerical accuracy
+   should be verified directly on the target backend.
 2. **Allowlisted response-span vocabulary projection (`response_span`)**:
    `split_backbone_and_head(model)` matches an explicit exact-class allowlist
    of verified plain causal LM implementations (`llama`, `qwen2`, `qwen3`,
@@ -241,18 +241,20 @@ post-training formulations aimed at 16 GiB unified memory:
    on target hardware. Inference kernels (`use_kernel=True`) remain unchanged.
    This change is self-contained inside `mlx_lm/layers/recurrent.py` and is a
    clean candidate for upstream contribution by the maintainer.
-4. **Offline reference log-probability precomputation & v2 hash-verified caching (DPO)**:
+4. **Offline reference log-probability precomputation & v3 hash-verified caching (DPO)**:
    computes scalar `(ref_chosen_logp, ref_rejected_logp)` once before training
    in no-grad mode, eliminating a second resident reference model during DPO
-   updates. Passing `--ref-cache` / `ref_cache_path` writes a version-2 JSON
+   updates. Passing `--ref-cache` / `ref_cache_path` writes a version-3 JSON
    cache atomically via unique temp files, tagged with a SHA-256 fingerprint
-   binding base model config/quantization/weights, forward split mode,
-   `disable_lora`/`eval_mode`, active LoRA weights/scales/dropout, tokenized
-   pairs, normalization, and a `payload_sha256` integrity digest over the
-   stored scores. Deterministic caching is refused if `eval_mode=False` with
-   nonzero LoRA dropout. Local cache files carry integrity digests against
-   accidental corruption and stale reuse, not cryptographic provenance—recompute
-   from scratch when provenance is untrusted.
+   binding base model `.args`/`.config` (including nested submodules and scalar
+   model attributes), quantization metadata, module classes, non-adapter weight
+   bytes, forward split mode, `disable_lora`/`eval_mode`, active LoRA
+   weights/scales/dropout, tokenized pairs, normalization, and a
+   `payload_sha256` integrity digest over the stored scores. Deterministic
+   caching is refused if `eval_mode=False` with any active dropout module
+   (LoRA or standalone `nn.Dropout`). Local cache files carry integrity digests
+   against accidental corruption and stale reuse, not cryptographic
+   provenance—recompute from scratch when provenance is untrusted.
 5. **DPO+NLL (RPO), pair-weighted accumulation, & likelihood-displacement telemetry**:
    DPO logs `chosen_delta` (`log pi - log pi_ref` on chosen responses) and
    `rejected_delta` at every step to detect likelihood displacement (on
@@ -270,8 +272,12 @@ post-training formulations aimed at 16 GiB unified memory:
    reduces combined chosen+rejected logits peak from `W_chosen + W_rejected` to
    `max(W_chosen, W_rejected)` (approaching half only when chosen and rejected
    response spans have equal width). Gradients match joint backward under
-   deterministic forwards or MLX-PRNG-only stochasticity; for custom non-MLX
-   stochastic modules, pass `--no-split-backward`.
+   deterministic forwards or uncheckpointed MLX-PRNG-only stochasticity; for
+   custom non-MLX stochastic modules, pass `--no-split-backward`. Because MLX's
+   `mx.checkpoint` recomputes forwards during backward without capturing an RNG
+   key, combining `grad_checkpoint` with nonzero dropout (LoRA or standalone
+   `nn.Dropout`) fails closed with `ValueError` in both split and joint modes
+   (use `dropout=0.0` with `grad_checkpoint`, or disable `grad_checkpoint`).
 7. **Zero-extra-memory `disable_adapters(model)`**:
    temporarily sets LoRA adapter `scale = 0.0` (with atomic `try/finally`
    restoration and DoRA validation) to evaluate the frozen base reference model
@@ -294,9 +300,12 @@ post-training formulations aimed at 16 GiB unified memory:
    `--max-hours` is a soft training-loop deadline: timing starts after
    reference precomputation and checkpoint restore, and is checked after each
    completed optimizer step with work remaining (so `--max-hours 0` runs one
-   accumulation window unless the run is already complete). Matching resume
-   trajectories hold when data, base weights, hyperparameters, software/backend
-   versions, and deterministic or MLX-PRNG-only forwards match.
+   accumulation window unless the run is already complete). Partial gradient
+   accumulation windows flush at every epoch boundary so extending a completed
+   epoch budget matches continuous multi-epoch training even on unaligned pair
+   counts. Matching resume trajectories hold when data, base weights,
+   hyperparameters, software/backend versions, and deterministic or
+   uncheckpointed MLX-PRNG-only forwards match.
 10. **EOS stop-token preservation & Schulman `k3` KL (GRPO)**:
     drives `batch_generate(..., include_stop_tokens=True)` so terminating EOS
     tokens and their pre-sampler model log-probabilities are preserved even on
@@ -324,19 +333,21 @@ To keep allocator retention bounded on 16 GiB Apple Silicon:
   higher-memory machines).
 - Capping `--cache-limit-gb` bounds only MLX's reusable buffer cache (not
   active tensor allocations or total OS process footprint). Setting
-  `wired_limit_mb=0` disables explicit Metal wiring and preserves that limit
-  across `mlx_lm.generate.wired_limit` and `BatchGenerator` while the guard is
-  active (restore previous limits via `restore_memory_guard(state)`).
+  `wired_limit_mb=0` disables explicit Metal wiring on Metal GPU and preserves
+  that limit across `mlx_lm.generate.wired_limit` and `BatchGenerator` while
+  the guard is active (cache-only calls with `wired_limit_mb=None` leave any
+  existing wired-limit preservation flag unchanged, and the CLI restores
+  previous limits on exit via `restore_memory_guard(state)`).
 - Pair the guard with `--checkpoint-dir` and `--max-hours` on long DPO/SimPO
   runs so progress checkpoints cleanly across sessions.
 
 ## Historical v0.1 Baseline Smoke Benchmark (Apple M4 16 GiB)
 
-The table below records historical baseline smoke measurements collected on
-revision `c9ff03b` (upstream `ab9fe474e9e2`) **prior to v0.2 additions**
-(chunked Gated DeltaNet, response-span projection, RPO, ref caching, and
-immutable-generation checkpoints). Paired v0.2 speedup or memory comparisons are
-not asserted here.
+The table below records historical baseline smoke measurements **first
+documented in `d007654`** (upstream base `ab9fe474e9e2`) **prior to v0.2
+additions** (chunked Gated DeltaNet, response-span projection, RPO, ref
+caching, and immutable-generation checkpoints). Paired v0.2 speedup or memory
+comparisons are not asserted here.
 
 Hardware & configuration:
 - **Device:** Apple M4 (`applegpu_g16g`), 16.0 GiB unified memory (11.84 GiB recommended Metal working set)

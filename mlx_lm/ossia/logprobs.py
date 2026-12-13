@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +27,9 @@ import numpy as np
 from mlx.utils import tree_flatten
 
 from ..tuner.utils import _is_adapter_param_name, _is_lora_adapter, disable_adapters
+from .utils import _dropout_prob, find_active_dropout_modules
 
-_REF_CACHE_VERSION = 2
+_REF_CACHE_VERSION = 3
 _ADAPTER_LEAF_NAMES = ("lora_a", "lora_b")
 
 # Exact allowlisted (module, qualname) classes whose __call__ performs plain
@@ -169,20 +171,29 @@ def per_token_logprobs_from_logits(
     return -mx.fast.cross_entropy(logits, targets.astype(mx.int32))
 
 
+def _is_exact_shipped_class(cls: type, allowed: frozenset[tuple[str, str]]) -> bool:
+    cls_key = (cls.__module__, cls.__qualname__)
+    if cls_key not in allowed:
+        return False
+    mod = sys.modules.get(cls.__module__)
+    return mod is not None and getattr(mod, cls.__qualname__, None) is cls
+
+
 def split_backbone_and_head(
     model: nn.Module,
 ) -> Optional[tuple[Callable[[mx.array], mx.array], Callable[[mx.array], mx.array]]]:
     """Return ``(backbone_fn, head_fn)`` for explicitly allowlisted architectures.
 
-    Uses exact class matching (never subclass or structural duck-typing) against
-    verified plain causal LMs whose ``__call__`` performs only
-    ``head(backbone(inputs))`` with no logit scaling, soft-capping, dummy-vocab
-    masking, pre-head width scaling, or vocab sharding. Returns ``None`` for all
-    other models so callers fall back safely to full ``model(inputs)``.
+    Uses exact shipped class identity (never subclass, redefined spoof class,
+    or structural duck-typing) against verified plain causal LMs whose
+    ``__call__`` performs only ``head(backbone(inputs))`` with no logit scaling,
+    soft-capping, dummy-vocab masking, pre-head width scaling, or vocab
+    sharding. Returns ``None`` for all other models so callers fall back safely
+    to full ``model(inputs)``.
     """
-    cls_key = (type(model).__module__, type(model).__qualname__)
+    cls = type(model)
 
-    if cls_key in _PLAIN_BACKBONE_HEAD_MODELS:
+    if _is_exact_shipped_class(cls, _PLAIN_BACKBONE_HEAD_MODELS):
         if getattr(model, "sharding_group", None) is not None:
             return None
         backbone = getattr(model, "model", None)
@@ -199,7 +210,7 @@ def split_backbone_and_head(
             return backbone, head_fn
         return None
 
-    if cls_key in _PLAIN_NESTED_LM_MODELS:
+    if _is_exact_shipped_class(cls, _PLAIN_NESTED_LM_MODELS):
         if getattr(model, "sharding_group", None) is not None:
             return None
         inner = getattr(model, "model", None)
@@ -217,7 +228,7 @@ def split_backbone_and_head(
             return backbone, head_fn
         return None
 
-    if cls_key in _PLAIN_EMBEDDING_HEAD_MODELS:
+    if _is_exact_shipped_class(cls, _PLAIN_EMBEDDING_HEAD_MODELS):
         backbone = getattr(model, "model", None)
         head_fn = getattr(getattr(backbone, "embedding", None), "as_linear", None)
         if callable(backbone) and callable(head_fn):
@@ -349,43 +360,69 @@ def _array_content_bytes(arr: mx.array) -> bytes:
 
 
 def _lora_dropout_prob(module: nn.Module) -> float:
-    dropout = getattr(module, "dropout", None)
-    if dropout is None:
-        return 0.0
-    if hasattr(dropout, "p"):
-        return float(dropout.p)
-    if hasattr(dropout, "_p_1"):
-        return float(1.0 - dropout._p_1)
-    return 0.0
+    return _dropout_prob(getattr(module, "dropout", None))
 
 
-def _serialize_config_obj(obj: Any) -> Any:
+def _serialize_config_obj(obj: Any, _seen: Optional[set[int]] = None) -> Any:
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
-    if isinstance(obj, (list, tuple)):
-        return [_serialize_config_obj(v) for v in obj]
-    if isinstance(obj, dict):
-        return {str(k): _serialize_config_obj(v) for k, v in sorted(obj.items())}
-    if hasattr(obj, "__dict__"):
-        return {
-            str(k): _serialize_config_obj(v)
-            for k, v in sorted(vars(obj).items())
-            if not str(k).startswith("_")
-        }
-    return repr(obj)
+    if isinstance(obj, mx.array):
+        return f"mx.array({tuple(obj.shape)},{obj.dtype})"
+    if isinstance(obj, nn.Module):
+        return f"module({type(obj).__module__}.{type(obj).__qualname__})"
+    if _seen is None:
+        _seen = set()
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return "<cycle>"
+    _seen.add(obj_id)
+    try:
+        if isinstance(obj, (list, tuple)):
+            return [_serialize_config_obj(v, _seen) for v in obj]
+        if isinstance(obj, dict):
+            return {
+                str(k): _serialize_config_obj(v, _seen)
+                for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))
+            }
+        if hasattr(obj, "__dict__"):
+            return {
+                "__class__": f"{type(obj).__module__}.{type(obj).__qualname__}",
+                **{
+                    str(k): _serialize_config_obj(v, _seen)
+                    for k, v in sorted(vars(obj).items())
+                    if not str(k).startswith("_")
+                },
+            }
+        return repr(obj)
+    finally:
+        _seen.discard(obj_id)
 
 
 def compute_base_model_digest(model: nn.Module) -> str:
-    """Compute a SHA-256 content digest over base config, quantization, and weights."""
+    """Compute a SHA-256 content digest over base configs, modules, quant, and weights."""
     h = hashlib.sha256()
     cls_id = f"{type(model).__module__}.{type(model).__qualname__}"
     h.update(f"base_v{_REF_CACHE_VERSION}|{cls_id}".encode("utf-8"))
-    model_args = getattr(model, "args", None)
-    if model_args is not None:
-        args_json = json.dumps(_serialize_config_obj(model_args), sort_keys=True)
-        h.update(b"|args:")
-        h.update(args_json.encode("utf-8"))
     for mod_name, module in sorted(model.named_modules(), key=lambda kv: kv[0]):
+        if _is_lora_adapter(module):
+            continue
+        mod_cls = f"{type(module).__module__}.{type(module).__qualname__}"
+        h.update(f"|mod:{mod_name}:{mod_cls}".encode("utf-8"))
+        for attr_name in ("args", "config"):
+            cfg_obj = getattr(module, attr_name, None)
+            if cfg_obj is not None:
+                cfg_json = json.dumps(_serialize_config_obj(cfg_obj), sort_keys=True)
+                h.update(f"|{mod_name}.{attr_name}:".encode("utf-8"))
+                h.update(cfg_json.encode("utf-8"))
+        if mod_name in ("", "model", "model.language_model"):
+            scalars = {
+                k: v
+                for k, v in sorted(vars(module).items())
+                if not k.startswith("_") and isinstance(v, (bool, int, float, str))
+            }
+            if scalars:
+                h.update(f"|{mod_name}.scalars:".encode("utf-8"))
+                h.update(json.dumps(scalars, sort_keys=True).encode("utf-8"))
         if isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
             q_bits = getattr(module, "bits", None)
             q_group = getattr(module, "group_size", None)
@@ -596,8 +633,8 @@ def load_ref_logprobs_cache(
     with open(path, "r", encoding="utf-8") as f:
         try:
             payload = json.load(f)
-        except json.JSONDecodeError as exc:
-            return _mismatch(f"malformed JSON ({exc})")
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            return _mismatch(f"malformed or unreadable JSON ({exc})")
 
     if not isinstance(payload, dict):
         return _mismatch(f"expected JSON object, got {type(payload).__name__}")
@@ -680,13 +717,16 @@ def precompute_ref_logprobs(
 
     cache_hash: Optional[str] = None
     if cache_path is not None:
-        if not eval_mode and not disable_lora:
-            for mod_name, module in model.named_modules():
-                if _is_lora_adapter(module) and _lora_dropout_prob(module) > 0.0:
-                    raise ValueError(
-                        f"Cannot cache ref logprobs deterministically with "
-                        f"eval_mode=False and nonzero dropout on '{mod_name}'."
-                    )
+        if not eval_mode:
+            active_dropouts = find_active_dropout_modules(
+                model, exclude_lora=disable_lora
+            )
+            if active_dropouts:
+                mod_name, prob = active_dropouts[0]
+                raise ValueError(
+                    f"Cannot cache ref logprobs deterministically with "
+                    f"eval_mode=False and nonzero dropout ({prob:.3g}) on '{mod_name}'."
+                )
         fp = compute_model_ref_fingerprint(
             model,
             disable_lora=disable_lora,

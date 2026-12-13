@@ -12,7 +12,16 @@ from mlx.utils import tree_flatten
 
 from mlx_lm import utils as mlx_utils
 from mlx_lm.generate import BatchGenerator, wired_limit
-from mlx_lm.models import afm7, granite, llama, minicpm, qwen3, qwen3_5
+from mlx_lm.models import (
+    afm7,
+    granite,
+    llama,
+    minicpm,
+    qwen2,
+    qwen3,
+    qwen3_5,
+    qwen3_next,
+)
 from mlx_lm.ossia import (
     LoRAConfig,
     PreferencePair,
@@ -465,7 +474,28 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
                         mx.eval(out_lp)
                     self.assertEqual(seen_shapes, [(2, span[1] - span[0], 32)])
 
-        # 2. Additional allowlisted models: qwen3, qwen3_5 (unsharded vs sharded), afm7
+        # 2. Additional allowlisted models: qwen2, qwen3, qwen3_5, qwen3_next, afm7
+        mx.random.seed(122)
+        q2 = qwen2.Model(
+            qwen2.ModelArgs(
+                model_type="qwen2",
+                hidden_size=32,
+                num_hidden_layers=1,
+                intermediate_size=64,
+                num_attention_heads=4,
+                rms_norm_eps=1e-5,
+                vocab_size=64,
+                num_key_value_heads=2,
+                tie_word_embeddings=True,
+            )
+        )
+        mx.eval(q2.parameters())
+        self.assertIsNotNone(split_backbone_and_head(q2))
+        q2_full = sequence_logprobs(q2, toks, mask)[1]
+        q2_span = sequence_logprobs(q2, toks, mask, response_span=span)[1]
+        mx.eval(q2_full, q2_span)
+        self.assertTrue(mx.allclose(q2_full, q2_span, atol=1e-5))
+
         mx.random.seed(123)
         q3 = qwen3.Model(
             qwen3.ModelArgs(
@@ -522,6 +552,43 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
         # Sharded qwen3_5 must fall back to full forward (returns None).
         q35.sharding_group = object()
         self.assertIsNone(split_backbone_and_head(q35))
+
+        mx.random.seed(1245)
+        q3n = qwen3_next.Model(
+            qwen3_next.ModelArgs(
+                model_type="qwen3_next",
+                hidden_size=32,
+                num_hidden_layers=2,
+                intermediate_size=64,
+                num_attention_heads=4,
+                linear_num_value_heads=4,
+                linear_num_key_heads=2,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+                linear_conv_kernel_dim=4,
+                num_experts=2,
+                num_experts_per_tok=1,
+                decoder_sparse_step=1,
+                shared_expert_intermediate_size=32,
+                mlp_only_layers=[0, 1],
+                moe_intermediate_size=32,
+                rms_norm_eps=1e-5,
+                vocab_size=64,
+                num_key_value_heads=2,
+                rope_theta=10000.0,
+                partial_rotary_factor=0.5,
+                max_position_embeddings=64,
+                head_dim=8,
+                tie_word_embeddings=False,
+                full_attention_interval=2,
+            )
+        )
+        mx.eval(q3n.parameters())
+        self.assertIsNotNone(split_backbone_and_head(q3n))
+        q3n_full = sequence_logprobs(q3n, toks, mask)[1]
+        q3n_span = sequence_logprobs(q3n, toks, mask, response_span=span)[1]
+        mx.eval(q3n_full, q3n_span)
+        self.assertTrue(mx.allclose(q3n_full, q3n_span, atol=1e-4))
 
         mx.random.seed(125)
         afm = afm7.Model(
@@ -679,9 +746,12 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
                 vocab_idx = mx.arange(logits.shape[-1])
                 return mx.where(vocab_idx >= 50, -mx.inf, logits)
 
-        masked_model = DummyVocabMaskedModel(
-            _make_tiny_llama(seed=130, tie_word_embeddings=False)
+        masked_base = _make_tiny_llama(seed=130, tie_word_embeddings=False)
+        apply_lora(
+            masked_base, LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1)
         )
+        _perturb_lora_b(masked_base, 0.1)
+        masked_model = DummyVocabMaskedModel(masked_base)
         self.assertIsNone(split_backbone_and_head(masked_model))
         # Include a dummy vocab token (>50) at a masked-out prompt/pad position!
         seqs_with_dummy = [
@@ -699,6 +769,41 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
         self.assertTrue(bool(mx.all(mx.isfinite(d_sum_full)).item()))
         self.assertTrue(mx.allclose(d_lp_full, d_lp_span, atol=1e-6))
         self.assertTrue(mx.allclose(d_sum_full, d_sum_span, atol=1e-6))
+        _, dm_full_g = nn.value_and_grad(
+            masked_model, lambda m: mx.sum(sequence_logprobs(m, d_toks, d_mask)[1])
+        )(masked_model)
+        _, dm_span_g = nn.value_and_grad(
+            masked_model,
+            lambda m: mx.sum(
+                sequence_logprobs(m, d_toks, d_mask, response_span=d_span)[1]
+            ),
+        )(masked_model)
+        mx.eval(dm_full_g, dm_span_g)
+        for (k1, v1), (k2, v2) in zip(tree_flatten(dm_full_g), tree_flatten(dm_span_g)):
+            self.assertEqual(k1, k2)
+            self.assertTrue(bool(mx.all(mx.isfinite(v2)).item()), k1)
+            self.assertLess(float(mx.max(mx.abs(v1 - v2)).item()), 1e-6, k1)
+
+        # B1 exact class identity: dynamically spoofed class matching module/qualname
+        # strings MUST NOT match the allowlist!
+        class SpoofLlama(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.args = inner.args
+                self.model = inner.model
+                self.lm_head = inner.lm_head
+
+            def __call__(self, inputs):
+                return self.lm_head(self.model(inputs)) * 0.25
+
+        SpoofLlama.__module__ = "mlx_lm.models.llama.model"
+        SpoofLlama.__qualname__ = "Model"
+        spoof = SpoofLlama(_make_tiny_llama(seed=132, tie_word_embeddings=False))
+        self.assertIsNone(split_backbone_and_head(spoof))
+        sp_full = sequence_logprobs(spoof, toks, mask)[1]
+        sp_span = sequence_logprobs(spoof, toks, mask, response_span=span)[1]
+        mx.eval(sp_full, sp_span)
+        self.assertTrue(mx.allclose(sp_full, sp_span, atol=1e-6))
 
         # Empty-completion row does not widen response_span; invalid inputs raise.
         empty_and_real = [
@@ -761,7 +866,8 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
             finally:
                 mlx_utils._PRESERVE_WIRED_LIMIT = prev_flag
 
-        # Real CPU execution + full restoration via restore_memory_guard.
+        # Real CPU execution: does not enable _PRESERVE_WIRED_LIMIT when Metal wiring did not run.
+        prev_preserve_cpu = mlx_utils._PRESERVE_WIRED_LIMIT
         info = apply_memory_guard(cache_limit_gb=0.5, wired_limit_mb=0)
         try:
             self.assertEqual(info["cache_limit_bytes"], 500_000_000)
@@ -769,12 +875,15 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
             self.assertTrue(info["cache_limit_applied"])
             if mx.default_device() == mx.cpu:
                 self.assertFalse(info["wired_limit_applied"])
+                self.assertFalse(info["preserve_wired_limit_applied"])
                 self.assertNotIn("wired_limit_bytes", info)
+                self.assertEqual(mlx_utils._PRESERVE_WIRED_LIMIT, prev_preserve_cpu)
         finally:
             restore_memory_guard(info)
 
         # Mocked GPU path: verify wired_limit=0 is preserved across
-        # maybe_set_recommended_wired_limit(), wired_limit(), and BatchGenerator (C5).
+        # maybe_set_recommended_wired_limit(), wired_limit(), BatchGenerator, AND
+        # nested cache-only calls (wired_limit_mb=None) (C5/C11).
         tiny = _make_tiny_llama(seed=131)
         cpu_stream = mx.default_stream(mx.cpu)
         wired_calls: list[int] = []
@@ -803,8 +912,21 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
                 mock_cache.assert_called_once_with(1_000_000_000)
                 self.assertEqual(wired_calls, [0])
                 self.assertTrue(gpu_info["wired_limit_applied"])
+                self.assertTrue(gpu_info["preserve_wired_limit_applied"])
                 self.assertEqual(gpu_info["wired_limit_bytes"], 0)
                 self.assertEqual(gpu_info["prev_wired_limit_bytes"], 4096)
+
+                # Nested cache-only call (wired_limit_mb=None) MUST keep preserve flag active!
+                nested_cache = apply_memory_guard(
+                    cache_limit_gb=0.25, wired_limit_mb=None
+                )
+                try:
+                    self.assertTrue(mlx_utils._PRESERVE_WIRED_LIMIT)
+                    self.assertFalse(nested_cache["preserve_wired_limit_applied"])
+                    self.assertIsNone(mlx_utils.maybe_set_recommended_wired_limit())
+                finally:
+                    restore_memory_guard(nested_cache)
+                self.assertTrue(mlx_utils._PRESERVE_WIRED_LIMIT)
 
                 # Subsequent generation helpers MUST NOT raise wired limit!
                 rec = mlx_utils.maybe_set_recommended_wired_limit()
@@ -820,6 +942,15 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
                 bgen.close()
                 self.assertEqual(current_wired, 0)
                 self.assertEqual(wired_calls, [0])
+
+                # Fractional MB converts accurately without truncating to 0.
+                frac_info = apply_memory_guard(cache_limit_gb=None, wired_limit_mb=0.5)
+                try:
+                    self.assertEqual(frac_info["wired_limit_bytes"], 500_000)
+                    self.assertEqual(current_wired, 500_000)
+                finally:
+                    restore_memory_guard(frac_info)
+                self.assertEqual(current_wired, 0)
             finally:
                 restore_memory_guard(gpu_info)
 

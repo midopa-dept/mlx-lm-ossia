@@ -16,10 +16,74 @@ from mlx.utils import tree_flatten
 
 from .. import utils as _mlx_lm_utils
 from ..tuner.trainer import grad_checkpoint
-from ..tuner.utils import _is_adapter_param_name, linear_to_lora_layers
+from ..tuner.utils import (
+    _is_adapter_param_name,
+    _is_lora_adapter,
+    linear_to_lora_layers,
+)
 from ..utils import load, quantize_model
 
 _ADAPTER_LEAF_NAMES = ("lora_a", "lora_b")
+_DROPOUT_TYPES = (nn.Dropout, nn.Dropout2d, nn.Dropout3d)
+
+
+def _dropout_prob(module: Any) -> float:
+    if module is None:
+        return 0.0
+    if hasattr(module, "p"):
+        return float(module.p)
+    if hasattr(module, "_p_1"):
+        return float(1.0 - module._p_1)
+    return 0.0
+
+
+def find_active_dropout_modules(
+    model: nn.Module, *, exclude_lora: bool = False
+) -> list[tuple[str, float]]:
+    """Return sorted ``(module_name, p)`` pairs for all nonzero dropout modules.
+
+    Detects both LoRA adapter dropout and standalone ``nn.Dropout`` /
+    ``Dropout2d`` / ``Dropout3d`` layers. Set ``exclude_lora=True`` when LoRA
+    adapters are disabled (short-circuited before LoRA dropout).
+    """
+    lora_prefixes: tuple[str, ...] = ()
+    if exclude_lora:
+        lora_prefixes = tuple(
+            f"{name}." if name else ""
+            for name, mod in model.named_modules()
+            if _is_lora_adapter(mod)
+        )
+    found: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    for name, module in sorted(model.named_modules(), key=lambda kv: kv[0]):
+        if _is_lora_adapter(module):
+            if exclude_lora:
+                continue
+            p = _dropout_prob(getattr(module, "dropout", None))
+            if p > 0.0 and name not in seen:
+                found.append((name, p))
+                seen.add(name)
+            continue
+        if isinstance(module, _DROPOUT_TYPES):
+            if exclude_lora and any(
+                (not pref or name.startswith(pref)) for pref in lora_prefixes
+            ):
+                continue
+            p = _dropout_prob(module)
+            if p > 0.0 and name not in seen:
+                parent = name.rsplit(".", 1)[0] if "." in name else ""
+                if parent not in seen:
+                    found.append((name, p))
+                    seen.add(name)
+    return found
+
+
+def has_grad_checkpoint(model: nn.Module) -> bool:
+    """Return ``True`` if any module in ``model`` is wrapped by ``grad_checkpoint``."""
+    for _, module in model.named_modules():
+        if getattr(type(module).__call__, "_grad_checkpointed", False):
+            return True
+    return False
 
 
 def sanitize_model_path(model_path: str | Path) -> str:
@@ -40,7 +104,7 @@ def sanitize_model_path(model_path: str | Path) -> str:
 
 def apply_memory_guard(
     cache_limit_gb: Optional[float] = 1.0,
-    wired_limit_mb: Optional[int] = 0,
+    wired_limit_mb: Optional[float] = 0,
     *,
     preserve_wired_limit: Optional[bool] = None,
 ) -> dict[str, Any]:
@@ -59,43 +123,51 @@ def apply_memory_guard(
             bytes; ``0`` disables explicit wiring). Applied only when the
             active default device is Metal GPU; pass ``None`` to leave
             unchanged.
-        preserve_wired_limit: When ``True`` (default whenever
-            ``wired_limit_mb`` is not ``None``), prevents
-            ``mlx_lm.utils.maybe_set_recommended_wired_limit()`` from raising
-            the wired limit during generation.
+        preserve_wired_limit: When ``None`` (default), enables preservation
+            only if ``wired_limit_mb`` was actually applied on Metal GPU, and
+            leaves the existing preservation flag unchanged on cache-only or
+            CPU calls. Pass ``True`` or ``False`` to set the flag explicitly.
 
     Returns:
         Dictionary summarizing the applied settings, which setters ran, and
         previous limits for restoration via ``restore_memory_guard``.
     """
     if cache_limit_gb is not None:
-        if isinstance(cache_limit_gb, bool) or not math.isfinite(cache_limit_gb):
+        if (
+            isinstance(cache_limit_gb, bool)
+            or not isinstance(cache_limit_gb, (int, float))
+            or not math.isfinite(float(cache_limit_gb))
+        ):
             raise ValueError(
                 f"cache_limit_gb must be a finite number >= 0, got {cache_limit_gb!r}"
             )
         if cache_limit_gb < 0:
             raise ValueError(f"cache_limit_gb must be >= 0, got {cache_limit_gb}")
     if wired_limit_mb is not None:
-        if isinstance(wired_limit_mb, bool) or not math.isfinite(wired_limit_mb):
+        if (
+            isinstance(wired_limit_mb, bool)
+            or not isinstance(wired_limit_mb, (int, float))
+            or not math.isfinite(float(wired_limit_mb))
+        ):
             raise ValueError(
-                f"wired_limit_mb must be a finite integer >= 0, got {wired_limit_mb!r}"
+                f"wired_limit_mb must be a finite number >= 0, got {wired_limit_mb!r}"
             )
         if wired_limit_mb < 0:
             raise ValueError(f"wired_limit_mb must be >= 0, got {wired_limit_mb}")
+    if preserve_wired_limit is not None and not isinstance(preserve_wired_limit, bool):
+        raise ValueError(
+            f"preserve_wired_limit must be a bool or None, got {preserve_wired_limit!r}"
+        )
 
-    want_preserve = (
-        (wired_limit_mb is not None)
-        if preserve_wired_limit is None
-        else bool(preserve_wired_limit)
-    )
-
+    prev_preserve = bool(_mlx_lm_utils._PRESERVE_WIRED_LIMIT)
     applied: dict[str, Any] = {
         "cache_limit_gb": cache_limit_gb,
         "wired_limit_mb": wired_limit_mb,
         "cache_limit_applied": False,
         "wired_limit_applied": False,
-        "preserve_wired_limit": want_preserve,
-        "prev_preserve_wired_limit": _mlx_lm_utils._PRESERVE_WIRED_LIMIT,
+        "preserve_wired_limit": prev_preserve,
+        "preserve_wired_limit_applied": False,
+        "prev_preserve_wired_limit": prev_preserve,
     }
 
     cache_mutated = False
@@ -105,7 +177,7 @@ def apply_memory_guard(
 
     try:
         if cache_limit_gb is not None and hasattr(mx, "set_cache_limit"):
-            limit_bytes = int(cache_limit_gb * 1_000_000_000)
+            limit_bytes = int(round(float(cache_limit_gb) * 1_000_000_000))
             prev_cache = mx.set_cache_limit(limit_bytes)
             cache_mutated = True
             applied["cache_limit_bytes"] = limit_bytes
@@ -113,7 +185,7 @@ def apply_memory_guard(
             applied["cache_limit_applied"] = True
 
         if wired_limit_mb is not None:
-            wired_bytes = int(wired_limit_mb) * 1_000_000
+            wired_bytes = int(round(float(wired_limit_mb) * 1_000_000))
             if (
                 hasattr(mx, "set_wired_limit")
                 and mx.default_device() == mx.gpu
@@ -125,13 +197,20 @@ def apply_memory_guard(
                 applied["prev_wired_limit_bytes"] = prev_wired
                 applied["wired_limit_applied"] = True
 
-        _mlx_lm_utils._PRESERVE_WIRED_LIMIT = want_preserve
+        if preserve_wired_limit is not None:
+            _mlx_lm_utils._PRESERVE_WIRED_LIMIT = preserve_wired_limit
+            applied["preserve_wired_limit"] = preserve_wired_limit
+            applied["preserve_wired_limit_applied"] = True
+        elif wired_mutated:
+            _mlx_lm_utils._PRESERVE_WIRED_LIMIT = True
+            applied["preserve_wired_limit"] = True
+            applied["preserve_wired_limit_applied"] = True
     except Exception:
         if wired_mutated and prev_wired is not None:
             mx.set_wired_limit(prev_wired)
         if cache_mutated and prev_cache is not None:
             mx.set_cache_limit(prev_cache)
-        _mlx_lm_utils._PRESERVE_WIRED_LIMIT = applied["prev_preserve_wired_limit"]
+        _mlx_lm_utils._PRESERVE_WIRED_LIMIT = prev_preserve
         raise
 
     return applied
@@ -139,7 +218,10 @@ def apply_memory_guard(
 
 def restore_memory_guard(state: dict[str, Any]) -> None:
     """Restore MLX cache/wired limits and preservation flag from ``apply_memory_guard``."""
-    if "prev_preserve_wired_limit" in state:
+    if (
+        state.get("preserve_wired_limit_applied")
+        and "prev_preserve_wired_limit" in state
+    ):
         _mlx_lm_utils._PRESERVE_WIRED_LIMIT = bool(state["prev_preserve_wired_limit"])
     if (
         state.get("wired_limit_applied")

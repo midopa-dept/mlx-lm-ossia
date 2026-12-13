@@ -31,7 +31,7 @@ verifier-hooked **GRPO**) and four core runtime primitives while remaining
   is also a clean candidate for upstream contribution by the maintainer.
 * **`mlx_lm.ossia` post-training package** (`mlx_lm.ossia`, CLI `mlx_lm.ossia`
   / `mlx_lm ossia`): QLoRA offline DPO / DPO+NLL (RPO) with likelihood
-  displacement deltas (`chosen_delta`, `rejected_delta`), v2 content-hashed
+  displacement deltas (`chosen_delta`, `rejected_delta`), v3 content-hashed
   reference log-prob caching, exact chain-rule split backward, allowlisted
   response-span vocab projection (with full-forward fallback), reference-free
   SimPO, online verifier-hooked GRPO with Schulman `k3` KL regularization,

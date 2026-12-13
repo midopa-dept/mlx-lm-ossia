@@ -36,7 +36,6 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_map
 
-from ..tuner.utils import _is_lora_adapter
 from .checkpoint import (
     CheckpointState,
     capture_mlx_rng_state,
@@ -55,7 +54,7 @@ from .logprobs import (
     response_span_from_sequences,
     sequence_logprobs,
 )
-from .utils import LoRAConfig
+from .utils import LoRAConfig, find_active_dropout_modules, has_grad_checkpoint
 
 
 @dataclass(slots=True)
@@ -140,6 +139,7 @@ class PreferenceTrainResult:
     resumed_from_step: int = 0
     exit_reason: str = "completed"
     saved_generation: Optional[str] = None
+    resumed_generation: Optional[str] = None
 
     @property
     def initial_loss(self) -> float:
@@ -269,30 +269,36 @@ def _compute_ref_digest(pairs: Sequence[PreferencePair]) -> Optional[str]:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _dropout_prob(dropout: Any) -> float:
-    if dropout is None:
-        return 0.0
-    if hasattr(dropout, "p"):
-        return float(dropout.p)
-    if hasattr(dropout, "_p_1"):
-        return float(1.0 - dropout._p_1)
-    return 0.0
+def _assert_no_stochastic_grad_checkpoint(
+    model: nn.Module, *, require_training_mode: bool = False
+) -> None:
+    if require_training_mode and not model.training:
+        return
+    if not has_grad_checkpoint(model):
+        return
+    dropouts = find_active_dropout_modules(model, exclude_lora=False)
+    if dropouts:
+        mod_name, prob = dropouts[0]
+        raise ValueError(
+            f"Gradient checkpointing cannot be combined with nonzero dropout "
+            f"({prob:.3g} on '{mod_name}'): mx.checkpoint recomputes forwards "
+            "without capturing RNG state, breaking deterministic backward and "
+            "RNG replay in both split and joint modes. Set dropout=0.0 or "
+            "disable grad_checkpoint."
+        )
 
 
 def _check_split_dropout(model: nn.Module) -> None:
-    for name, module in model.named_modules():
-        if not _is_lora_adapter(module):
-            continue
-        p = _dropout_prob(getattr(module, "dropout", None))
-        if p > 0.0:
-            warnings.warn(
-                f"LoRA module '{name}' has dropout={p:.3g} > 0 with split_backward=True; "
-                "split mode replays MLX global RNG per branch, while custom non-MLX "
-                "stochastic modules require split_backward=False.",
-                RuntimeWarning,
-                stacklevel=3,
-            )
-            break
+    dropouts = find_active_dropout_modules(model, exclude_lora=False)
+    if dropouts:
+        name, p = dropouts[0]
+        warnings.warn(
+            f"Module '{name}' has dropout={p:.3g} > 0 with split_backward=True; "
+            "split mode replays MLX global RNG per branch, while custom non-MLX "
+            "stochastic modules require split_backward=False.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def _seq_scores(
@@ -455,6 +461,7 @@ def dpo_step_grads_joint(
     _validate_loss_hyperparams(
         beta=beta, label_smoothing=label_smoothing, rpo_alpha=rpo_alpha
     )
+    _assert_no_stochastic_grad_checkpoint(model, require_training_mode=True)
     metrics_box: dict[str, mx.array] = {}
 
     def loss_fn(m: nn.Module) -> mx.array:
@@ -523,6 +530,7 @@ def dpo_step_grads_split(
     _validate_loss_hyperparams(
         beta=beta, label_smoothing=label_smoothing, rpo_alpha=rpo_alpha
     )
+    _assert_no_stochastic_grad_checkpoint(model, require_training_mode=True)
     rng_w = capture_mlx_rng_state()
     pi_w_val, pi_w_mean_val = _seq_scores(
         model,
@@ -614,6 +622,7 @@ def simpo_step_grads_joint(
 ) -> tuple[mx.array, dict[str, mx.array], Any]:
     """Compute SimPO loss, metrics, and gradients via a standard joint pass."""
     _validate_loss_hyperparams(beta=beta, label_smoothing=label_smoothing, gamma=gamma)
+    _assert_no_stochastic_grad_checkpoint(model, require_training_mode=True)
     metrics_box: dict[str, mx.array] = {}
 
     def loss_fn(m: nn.Module) -> mx.array:
@@ -664,6 +673,7 @@ def simpo_step_grads_split(
     passes and replays MLX global RNG per branch.
     """
     _validate_loss_hyperparams(beta=beta, label_smoothing=label_smoothing, gamma=gamma)
+    _assert_no_stochastic_grad_checkpoint(model, require_training_mode=True)
     rng_w = capture_mlx_rng_state()
     pi_w_val, _ = _seq_scores(
         model,
@@ -793,6 +803,7 @@ def _run_preference_loop(
     start_epoch = 0
     start_sample_index = 0
     resumed_from_step = 0
+    resumed_generation: Optional[str] = None
     saved_generation: Optional[str] = None
 
     if resume_from is not None:
@@ -814,7 +825,7 @@ def _run_preference_loop(
         start_epoch = ckpt_state.epoch
         start_sample_index = ckpt_state.sample_index
         total_tokens = ckpt_state.total_tokens
-        saved_generation = ckpt_state.generation
+        resumed_generation = ckpt_state.generation
     else:
         mx.random.seed(seed)
 
@@ -840,7 +851,8 @@ def _run_preference_loop(
             stopped_at_deadline=False,
             resumed_from_step=resumed_from_step,
             exit_reason="already_completed",
-            saved_generation=saved_generation,
+            saved_generation=None,
+            resumed_generation=resumed_generation,
         )
 
     acc_grads: Any = None
@@ -1027,12 +1039,33 @@ def _run_preference_loop(
                     _save_progress_once(
                         last_next_epoch, last_next_sample, done=not has_more
                     )
+
+        # Flush any partial accumulation window at every epoch boundary so
+        # epoch-budget extensions match continuous multi-epoch runs exactly.
+        if not stop_training and acc_pairs > 0:
+            _flush_step()
+            last_next_epoch, last_next_sample = ep + 1, 0
+            has_more = last_next_epoch < epochs and (
+                max_steps is None or opt_step < max_steps
+            )
+            if max_steps is not None and opt_step >= max_steps:
+                hit_max_steps = True
+                stop_training = True
+            elif deadline is not None and time.perf_counter() >= deadline and has_more:
+                _save_progress_once(last_next_epoch, last_next_sample, done=False)
+                stopped_at_deadline = True
+                stop_training = True
+            elif (
+                save_every_steps > 0
+                and checkpoint_dir is not None
+                and opt_step % save_every_steps == 0
+            ):
+                _save_progress_once(
+                    last_next_epoch, last_next_sample, done=not has_more
+                )
+
         if stop_training:
             break
-
-    if not stop_training and acc_pairs > 0:
-        _flush_step()
-        last_next_epoch, last_next_sample = epochs, 0
 
     if (
         not stopped_at_deadline
@@ -1065,6 +1098,7 @@ def _run_preference_loop(
         resumed_from_step=resumed_from_step,
         exit_reason=exit_reason,
         saved_generation=saved_generation,
+        resumed_generation=resumed_generation,
     )
 
 
@@ -1083,6 +1117,7 @@ def train_dpo(
     cfg = config if config is not None else DPOConfig()
 
     # Validate hyperparameters and loop settings BEFORE costly ref precomputation.
+    _assert_no_stochastic_grad_checkpoint(model, require_training_mode=False)
     _validate_loss_hyperparams(
         beta=cfg.beta,
         label_smoothing=cfg.label_smoothing,
@@ -1232,6 +1267,7 @@ def train_simpo(
     """Train LoRA adapters with reference-free SimPO."""
     cfg = config if config is not None else SimPOConfig()
 
+    _assert_no_stochastic_grad_checkpoint(model, require_training_mode=False)
     _validate_loss_hyperparams(
         beta=cfg.beta,
         label_smoothing=cfg.label_smoothing,

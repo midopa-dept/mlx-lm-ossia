@@ -10,10 +10,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_unflatten
 
-from mlx_lm.models import llama
+from mlx_lm.models import llama, plamo3
 from mlx_lm.ossia import (
     CheckpointState,
     DPOConfig,
@@ -22,6 +23,7 @@ from mlx_lm.ossia import (
     SimPOConfig,
     TokenizedSequence,
     apply_lora,
+    compute_base_model_digest,
 )
 from mlx_lm.ossia import dpo as dpo_mod
 from mlx_lm.ossia import load_checkpoint
@@ -94,7 +96,7 @@ def _step_optimizer_once(model: llama.Model, opt: optim.Optimizer) -> None:
 
 
 class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
-    def test_ref_logprob_cache_v2_identity_corruption_and_symlink_safety(self):
+    def test_ref_logprob_cache_v3_identity_corruption_and_symlink_safety(self):
         model_a = _make_tiny_llama(seed=401)
         apply_lora(model_a, LoRAConfig(rank=4, scale=2.0, dropout=0.0, num_layers=-1))
         model_b = _make_tiny_llama(seed=999)
@@ -105,14 +107,14 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             tmp_path = Path(tmpdir)
             cache_path = tmp_path / "ref_cache.json"
 
-            # First run computes and writes v2 cache with payload_sha256.
+            # First run computes and writes v3 cache with payload_sha256.
             first = precompute_ref_logprobs(
                 model_a, pairs, batch_size=2, cache_path=cache_path
             )
             self.assertTrue(cache_path.is_file())
             self.assertEqual(len(first), len(pairs))
             raw = json.loads(cache_path.read_text())
-            self.assertEqual(raw["version"], 2)
+            self.assertEqual(raw["version"], 3)
             self.assertIn("payload_sha256", raw)
 
             # Second run hits cache with 0 forward passes.
@@ -320,6 +322,118 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             )
             self.assertEqual(loaded_conc, first)
 
+            # C10: Invalid UTF-8 bytes handled cleanly in strict and non-strict modes.
+            utf8_cache = tmp_path / "bad_utf8.json"
+            utf8_cache.write_bytes(b"\xff\xfe\xfd")
+            with self.assertRaises(ValueError):
+                precompute_ref_logprobs(
+                    model_a, pairs, batch_size=2, cache_path=utf8_cache
+                )
+            self.assertEqual(
+                precompute_ref_logprobs(
+                    model_a,
+                    pairs,
+                    batch_size=2,
+                    cache_path=utf8_cache,
+                    recompute_on_mismatch=True,
+                ),
+                first,
+            )
+
+            # R2-1 (C1): PLaMo3 stores config on `.config` (not `.args`); toggling
+            # `scale_embedding` with identical weight tensors MUST change base digest
+            # and invalidate both ref-logprob cache and SimPO checkpoint resume!
+            def _make_tiny_plamo3(scale_embedding: bool) -> plamo3.Model:
+                mx.random.seed(415)
+                cfg = plamo3.ModelArgs(
+                    hidden_size=32,
+                    num_hidden_layers=1,
+                    intermediate_size=64,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=8,
+                    vocab_size=64,
+                    scale_embedding=scale_embedding,
+                )
+                m = plamo3.Model(cfg)
+                mx.eval(m.parameters())
+                return m
+
+            p_false = _make_tiny_plamo3(scale_embedding=False)
+            p_true = _make_tiny_plamo3(scale_embedding=True)
+            self.assertNotEqual(
+                compute_base_model_digest(p_false),
+                compute_base_model_digest(p_true),
+            )
+            plamo_cache = tmp_path / "plamo3_ref.json"
+            precompute_ref_logprobs(
+                p_false, pairs[:2], batch_size=2, cache_path=plamo_cache
+            )
+            with self.assertRaises(ValueError):
+                precompute_ref_logprobs(
+                    p_true, pairs[:2], batch_size=2, cache_path=plamo_cache
+                )
+
+            # SimPO checkpoint resume also rejects PLaMo3 scale_embedding toggle!
+            plamo_ckpt = tmp_path / "plamo3_simpo_ckpt"
+            plamo_lora = LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1)
+            mx.random.seed(417)
+            apply_lora(p_false, plamo_lora)
+            train_simpo(
+                p_false,
+                pairs[:2],
+                SimPOConfig(
+                    beta=2.0,
+                    gamma=1.0,
+                    learning_rate=1e-3,
+                    batch_size=1,
+                    epochs=2,
+                    max_steps=1,
+                    seed=5,
+                    checkpoint_dir=plamo_ckpt,
+                ),
+                lora_config=plamo_lora,
+            )
+            mx.random.seed(417)
+            apply_lora(p_true, plamo_lora)
+            with self.assertRaises(ValueError):
+                train_simpo(
+                    p_true,
+                    pairs[:2],
+                    SimPOConfig(
+                        beta=2.0,
+                        gamma=1.0,
+                        learning_rate=1e-3,
+                        batch_size=1,
+                        epochs=2,
+                        seed=5,
+                        resume_from=plamo_ckpt,
+                    ),
+                    lora_config=plamo_lora,
+                )
+
+            # R2-1 (C1): Standalone nn.Dropout (non-LoRA) refuses deterministic caching
+            # in eval_mode=False even when disable_lora=True!
+            class ModelWithStandaloneDropout(nn.Module):
+                def __init__(self, inner: llama.Model):
+                    super().__init__()
+                    self.inner = inner
+                    self.drop = nn.Dropout(0.2)
+
+                def __call__(self, inputs: mx.array) -> mx.array:
+                    return self.drop(self.inner(inputs))
+
+            stoch_wrapper = ModelWithStandaloneDropout(_make_tiny_llama(seed=416))
+            with self.assertRaises(ValueError):
+                precompute_ref_logprobs(
+                    stoch_wrapper,
+                    pairs[:2],
+                    batch_size=2,
+                    disable_lora=True,
+                    eval_mode=False,
+                    cache_path=tmp_path / "standalone_drop.json",
+                )
+
     def test_immutable_generation_checkpoints_failure_injection_and_premutation_guards(
         self,
     ):
@@ -391,6 +505,7 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                 self.assertTrue(mx.array_equal(v, step1_opt[k]))
 
             # Reject incomplete post-update snapshot (step > 0, uninitialized optimizer).
+            latest_before_rejects = (ckpt_dir / "LATEST").read_text(encoding="utf-8")
             uninit_opt = optim.AdamW(learning_rate=1e-3, bias_correction=True)
             with self.assertRaises(ValueError):
                 save_checkpoint(
@@ -399,14 +514,67 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                     uninit_opt,
                     CheckpointState(algorithm="dpo", step=1, epoch=0, sample_index=1),
                 )
+            self.assertEqual(
+                (ckpt_dir / "LATEST").read_text(encoding="utf-8"),
+                latest_before_rejects,
+            )
+
+            # R2-3 (C2): Reject step-0 save when optimizer is already at step 1!
+            with self.assertRaises(ValueError):
+                save_checkpoint(
+                    ckpt_dir,
+                    fresh,
+                    fresh_opt,
+                    CheckpointState(algorithm="dpo", step=0, epoch=0, sample_index=0),
+                )
+            self.assertEqual(
+                (ckpt_dir / "LATEST").read_text(encoding="utf-8"),
+                latest_before_rejects,
+            )
+
+            # R2-3 (C2): Reject wrong-shaped or wrong-dtype Adam moments BEFORE publishing!
+            valid_opt_flat = dict(tree_flatten(fresh_opt.state))
+            first_m_key = next(k for k in valid_opt_flat if k.endswith(".m"))
+            orig_m = valid_opt_flat[first_m_key]
+
+            wrong_shape_flat = dict(valid_opt_flat)
+            wrong_shape_flat[first_m_key] = mx.zeros((1, 1), dtype=orig_m.dtype)
+            fresh_opt.state = tree_unflatten(list(wrong_shape_flat.items()))
+            fresh_opt._initialized = True
+            with self.assertRaises(ValueError):
+                save_checkpoint(
+                    ckpt_dir,
+                    fresh,
+                    fresh_opt,
+                    CheckpointState(algorithm="dpo", step=1, epoch=0, sample_index=1),
+                )
+            self.assertEqual(
+                (ckpt_dir / "LATEST").read_text(encoding="utf-8"),
+                latest_before_rejects,
+            )
+
+            wrong_dtype_flat = dict(valid_opt_flat)
+            wrong_dtype_flat[first_m_key] = mx.zeros(orig_m.shape, dtype=mx.float16)
+            fresh_opt.state = tree_unflatten(list(wrong_dtype_flat.items()))
+            fresh_opt._initialized = True
+            with self.assertRaises(ValueError):
+                save_checkpoint(
+                    ckpt_dir,
+                    fresh,
+                    fresh_opt,
+                    CheckpointState(algorithm="dpo", step=1, epoch=0, sample_index=1),
+                )
+            self.assertEqual(
+                (ckpt_dir / "LATEST").read_text(encoding="utf-8"),
+                latest_before_rejects,
+            )
 
             # Reject non-finite optimizer tensor BEFORE writing anything new.
-            bad_opt_state = dict(tree_flatten(fresh_opt.state))
-            first_m_key = next(k for k in bad_opt_state if k.endswith(".m"))
+            bad_opt_state = dict(valid_opt_flat)
             bad_opt_state[first_m_key] = mx.full(
-                bad_opt_state[first_m_key].shape,
+                orig_m.shape,
                 float("nan"),
-                dtype=bad_opt_state[first_m_key].dtype,
+                dtype=orig_m.dtype,
             )
             fresh_opt.state = tree_unflatten(list(bad_opt_state.items()))
             fresh_opt._initialized = True
@@ -417,7 +585,37 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                     fresh_opt,
                     CheckpointState(algorithm="dpo", step=1, epoch=0, sample_index=1),
                 )
+            self.assertEqual(
+                (ckpt_dir / "LATEST").read_text(encoding="utf-8"),
+                latest_before_rejects,
+            )
             self.assertEqual(peek_checkpoint(ckpt_dir).generation, gen1_name)
+
+            # R2-3 (C2): Loading a step-0 snapshot (no moments) resets an already-used
+            # optimizer so stale moments never survive!
+            step0_root = tmp_path / "step0_ckpt"
+            s0_model = _make_tiny_llama(seed=410)
+            apply_lora(s0_model, lora_cfg)
+            s0_opt = optim.AdamW(learning_rate=1e-3, bias_correction=True)
+            save_checkpoint(
+                step0_root,
+                s0_model,
+                s0_opt,
+                CheckpointState(algorithm="dpo", step=0, epoch=0, sample_index=0),
+                lora_config=lora_cfg,
+            )
+            used_opt = optim.AdamW(learning_rate=1e-3, bias_correction=True)
+            _step_optimizer_once(s0_model, used_opt)
+            self.assertEqual(int(used_opt.state["step"].item()), 1)
+            load_checkpoint(step0_root, s0_model, used_opt)
+            self.assertEqual(int(used_opt.state["step"].item()), 0)
+            self.assertFalse(getattr(used_opt, "_initialized", False))
+            self.assertFalse(
+                any(
+                    k.endswith(".m") or k.endswith(".v")
+                    for k, _ in tree_flatten(used_opt.state)
+                )
+            )
 
             # Pre-mutation atomicity on load_checkpoint: corrupt optimizer.safetensors
             # (missing key, with recomputed file digest so tensor schema check fires)
@@ -480,13 +678,14 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             for k, v in tree_flatten(victim_opt.state):
                 self.assertTrue(mx.array_equal(v, before_opt[k]))
 
-            # Path traversal in LATEST is rejected immediately.
+            # Path traversal and mismatched LATEST.step are rejected immediately.
             bad_latest = tmp_path / "trav_ckpt"
             bad_latest.mkdir()
             (bad_latest / "LATEST").write_text(
                 json.dumps(
                     {
                         "version": 2,
+                        "step": 1,
                         "generation": "../corrupt_ckpt",
                         "state_sha256": "0" * 64,
                     }
@@ -495,7 +694,25 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             with self.assertRaises(ValueError):
                 peek_checkpoint(bad_latest)
 
-            # CLI path overlap rejection (--output vs --checkpoint-dir / --ref-cache).
+            # Mismatched LATEST.step vs state.json step is rejected immediately.
+            bad_step_root = tmp_path / "bad_step_ptr"
+            save_checkpoint(
+                bad_step_root,
+                model,
+                opt,
+                CheckpointState(algorithm="dpo", step=2, epoch=0, sample_index=2),
+                lora_config=lora_cfg,
+            )
+            bs_latest = bad_step_root / "LATEST"
+            bs_raw = json.loads(bs_latest.read_text(encoding="utf-8"))
+            bs_raw["step"] = 999
+            bs_latest.write_text(json.dumps(bs_raw, indent=2, sort_keys=True) + "\n")
+            with self.assertRaises(ValueError):
+                peek_checkpoint(bad_step_root)
+
+            # R2-2 (C2): CLI path overlap rejection covers --checkpoint-dir,
+            # --resume-from (including LATEST generation subdir and aliased export
+            # files), and --ref-cache; original root remains intact and loadable!
             parser = build_parser()
             same_dir_args = parser.parse_args(
                 [
@@ -531,11 +748,58 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _validate_cli_checkpoint_and_paths(nested_ref_args)
 
+            resume_gen_overlap = parser.parse_args(
+                [
+                    "dpo",
+                    "--model",
+                    "org/m",
+                    "--data",
+                    "d.jsonl",
+                    "--resume-from",
+                    str(ckpt_dir),
+                    "--output",
+                    str(ckpt_dir / gen1_name),
+                ]
+            )
+            with self.assertRaises(ValueError):
+                _validate_cli_checkpoint_and_paths(resume_gen_overlap)
+
+            # Aliased symlinked export file pointing into resume generation rejected too!
+            alias_out = tmp_path / "alias_out"
+            alias_out.mkdir()
+            os.symlink(
+                ckpt_dir / gen1_name / "adapters.safetensors",
+                alias_out / "adapters.safetensors",
+            )
+            alias_overlap = parser.parse_args(
+                [
+                    "dpo",
+                    "--model",
+                    "org/m",
+                    "--data",
+                    "d.jsonl",
+                    "--resume-from",
+                    str(ckpt_dir),
+                    "--output",
+                    str(alias_out),
+                ]
+            )
+            with self.assertRaises(ValueError):
+                _validate_cli_checkpoint_and_paths(alias_overlap)
+
+            # Original checkpoint root ckpt_dir remains completely intact and loadable!
+            verify_m = _make_tiny_llama(seed=410)
+            apply_lora(verify_m, lora_cfg)
+            verify_opt = optim.AdamW(
+                learning_rate=1e-3, weight_decay=0.01, bias_correction=True
+            )
+            self.assertEqual(load_checkpoint(ckpt_dir, verify_m, verify_opt).step, 1)
+
     def test_dpo_mid_epoch_and_cross_epoch_resume_exact_parity_with_optimizer_and_dropout(
         self,
     ):
-        # C3: 5 pairs, batch_size=1, grad_accum_steps=2, epochs=2 => 5 total updates
-        # (including cross-epoch pair carryover and unequal accumulation).
+        # C3 / R2-4: 5 pairs, batch_size=1, grad_accum_steps=2, epochs=2 => 6 total updates
+        # (3 per epoch, flushing the partial 1-pair final window at every epoch boundary!).
         pairs = _make_pairs(5)
         lora_cfg = LoRAConfig(rank=4, scale=2.0, dropout=0.0, num_layers=-1)
 
@@ -569,7 +833,7 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                 ),
                 lora_config=lora_cfg,
             )
-            self.assertEqual(len(baseline_res.steps), 5)
+            self.assertEqual(len(baseline_res.steps), 6)
             self.assertEqual(baseline_res.exit_reason, "completed")
             base_gen = base_ckpt / baseline_res.saved_generation
             base_opt_tensors = mx.load(str(base_gen / "optimizer.safetensors"))
@@ -699,7 +963,7 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                 lora_config=lora_cfg,
             )
             self.assertEqual(part2_res.resumed_from_step, 1)
-            self.assertEqual([s.step for s in part2_res.steps], [2, 3, 4, 5])
+            self.assertEqual([s.step for s in part2_res.steps], [2, 3, 4, 5, 6])
             self.assertEqual(part2_res.exit_reason, "completed")
 
             for s_base, s_res in zip(baseline_res.steps[1:], part2_res.steps):
@@ -796,60 +1060,155 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
                 self.assertEqual(k1, k2)
                 self.assertLess(float(mx.max(mx.abs(v1 - v2)).item()), 1e-5, k1)
 
-            # C3: Budget extension (completed 1-epoch checkpoint extended to epochs=2).
-            ext_ckpt = tmp_path / "ext_ckpt"
-            ext_base = _make_dpo_model()
-            train_dpo(
-                ext_base,
-                _make_pairs(4),
-                DPOConfig(
-                    beta=0.2,
-                    learning_rate=5e-3,
-                    batch_size=2,
-                    epochs=2,
-                    seed=13,
-                ),
-                lora_config=lora_cfg,
-            )
+            # R2-4 (C3/C11): Unaligned epoch-budget extension (5 pairs, batch 1,
+            # grad_accum=2: 1 epoch -> extend to 2 epochs == continuous 2 epochs)
+            # verified for BOTH DPO and SimPO on adapters AND optimizer tensors!
+            ext_dpo_ckpt = tmp_path / "ext_dpo_ckpt"
             ext_m1 = _make_dpo_model()
             r1 = train_dpo(
                 ext_m1,
-                _make_pairs(4),
+                pairs,
                 DPOConfig(
                     beta=0.2,
                     learning_rate=5e-3,
-                    batch_size=2,
+                    batch_size=1,
+                    grad_accum_steps=2,
                     epochs=1,
-                    seed=13,
-                    checkpoint_dir=ext_ckpt,
+                    split_backward=True,
+                    seed=19,
+                    rpo_alpha=0.25,
+                    ref_cache_path=ref_cache,
+                    checkpoint_dir=ext_dpo_ckpt,
                 ),
                 lora_config=lora_cfg,
             )
-            self.assertEqual(len(r1.steps), 2)
-            self.assertTrue(peek_checkpoint(ext_ckpt).done)
+            self.assertEqual(len(r1.steps), 3)
+            self.assertTrue(peek_checkpoint(ext_dpo_ckpt).done)
 
             ext_m2 = _make_dpo_model()
             r2 = train_dpo(
                 ext_m2,
-                _make_pairs(4),
+                pairs,
                 DPOConfig(
                     beta=0.2,
                     learning_rate=5e-3,
-                    batch_size=2,
+                    batch_size=1,
+                    grad_accum_steps=2,
                     epochs=2,
-                    seed=13,
-                    checkpoint_dir=ext_ckpt,
-                    resume_from=ext_ckpt,
+                    split_backward=True,
+                    seed=19,
+                    rpo_alpha=0.25,
+                    ref_cache_path=ref_cache,
+                    checkpoint_dir=ext_dpo_ckpt,
+                    resume_from=ext_dpo_ckpt,
                 ),
                 lora_config=lora_cfg,
             )
-            self.assertEqual([s.step for s in r2.steps], [3, 4])
+            self.assertEqual([s.step for s in r2.steps], [4, 5, 6])
+            self.assertEqual(r2.resumed_generation, r1.saved_generation)
+            self.assertNotEqual(r2.saved_generation, r1.saved_generation)
             for (k1, v1), (k2, v2) in zip(
-                tree_flatten(ext_base.trainable_parameters()),
+                tree_flatten(baseline_model.trainable_parameters()),
                 tree_flatten(ext_m2.trainable_parameters()),
             ):
                 self.assertEqual(k1, k2)
                 self.assertLess(float(mx.max(mx.abs(v1 - v2)).item()), 1e-5, k1)
+            ext_dpo_opt = mx.load(
+                str(ext_dpo_ckpt / r2.saved_generation / "optimizer.safetensors")
+            )
+            for k in sorted(base_opt_tensors):
+                diff = float(
+                    mx.max(
+                        mx.abs(
+                            base_opt_tensors[k].astype(mx.float32)
+                            - ext_dpo_opt[k].astype(mx.float32)
+                        )
+                    ).item()
+                )
+                self.assertLess(diff, 1e-5, f"DPO extended optimizer mismatch on {k}")
+
+            # Same unaligned 5-pair 1+1 epoch extension parity check for SimPO!
+            simpo_base_ckpt = tmp_path / "simpo_ext_base"
+            simpo_ext_ckpt = tmp_path / "simpo_ext_res"
+            sb_model = _make_dpo_model()
+            sb_res = train_simpo(
+                sb_model,
+                pairs,
+                SimPOConfig(
+                    beta=2.0,
+                    gamma=1.0,
+                    learning_rate=5e-3,
+                    batch_size=1,
+                    grad_accum_steps=2,
+                    epochs=2,
+                    split_backward=True,
+                    seed=23,
+                    checkpoint_dir=simpo_base_ckpt,
+                ),
+                lora_config=lora_cfg,
+            )
+            self.assertEqual(len(sb_res.steps), 6)
+            sb_opt = mx.load(
+                str(simpo_base_ckpt / sb_res.saved_generation / "optimizer.safetensors")
+            )
+
+            se1_model = _make_dpo_model()
+            se1_res = train_simpo(
+                se1_model,
+                pairs,
+                SimPOConfig(
+                    beta=2.0,
+                    gamma=1.0,
+                    learning_rate=5e-3,
+                    batch_size=1,
+                    grad_accum_steps=2,
+                    epochs=1,
+                    split_backward=True,
+                    seed=23,
+                    checkpoint_dir=simpo_ext_ckpt,
+                ),
+                lora_config=lora_cfg,
+            )
+            self.assertEqual(len(se1_res.steps), 3)
+            self.assertTrue(peek_checkpoint(simpo_ext_ckpt).done)
+
+            se2_model = _make_dpo_model()
+            se2_res = train_simpo(
+                se2_model,
+                pairs,
+                SimPOConfig(
+                    beta=2.0,
+                    gamma=1.0,
+                    learning_rate=5e-3,
+                    batch_size=1,
+                    grad_accum_steps=2,
+                    epochs=2,
+                    split_backward=True,
+                    seed=23,
+                    checkpoint_dir=simpo_ext_ckpt,
+                    resume_from=simpo_ext_ckpt,
+                ),
+                lora_config=lora_cfg,
+            )
+            self.assertEqual([s.step for s in se2_res.steps], [4, 5, 6])
+            for (k1, v1), (k2, v2) in zip(
+                tree_flatten(sb_model.trainable_parameters()),
+                tree_flatten(se2_model.trainable_parameters()),
+            ):
+                self.assertEqual(k1, k2)
+                self.assertLess(float(mx.max(mx.abs(v1 - v2)).item()), 1e-5, k1)
+            se2_opt = mx.load(
+                str(simpo_ext_ckpt / se2_res.saved_generation / "optimizer.safetensors")
+            )
+            for k in sorted(sb_opt):
+                diff = float(
+                    mx.max(
+                        mx.abs(
+                            sb_opt[k].astype(mx.float32) - se2_opt[k].astype(mx.float32)
+                        )
+                    ).item()
+                )
+                self.assertLess(diff, 1e-5, f"SimPO extended optimizer mismatch on {k}")
 
             # C3: SFT-reference run (disable_lora_for_ref=False) rejects mismatched SFT ref on resume!
             sft_ckpt = tmp_path / "sft_ckpt"
@@ -1048,6 +1407,8 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             self.assertEqual(d_again.exit_reason, "already_completed")
             self.assertEqual(len(d_again.steps), 0)
             self.assertEqual(d_again.resumed_from_step, 1)
+            self.assertEqual(d_again.resumed_generation, d_done.saved_generation)
+            self.assertIsNone(d_again.saved_generation)
             for k, v in tree_flatten(dm2.trainable_parameters()):
                 self.assertTrue(mx.array_equal(v, trained_weights[k]))
 
