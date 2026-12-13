@@ -6,7 +6,14 @@ from typing import Optional
 
 from ..tuner.trainer import grad_checkpoint
 from ..tuner.utils import disable_adapters
-from .checkpoint import CheckpointState, load_checkpoint, save_checkpoint
+from .checkpoint import (
+    CheckpointState,
+    capture_mlx_rng_state,
+    load_checkpoint,
+    peek_checkpoint,
+    restore_mlx_rng_state,
+    save_checkpoint,
+)
 from .data import (
     build_preference_pairs,
     encode_prompt,
@@ -99,6 +106,7 @@ __all__ = [
     "attach_ref_logprobs",
     "build_preference_pairs",
     "build_response_mask",
+    "capture_mlx_rng_state",
     "collate_sequences",
     "compute_base_model_digest",
     "compute_group_advantages",
@@ -123,10 +131,12 @@ __all__ = [
     "load_verifier",
     "main",
     "mean_logprobs",
+    "peek_checkpoint",
     "per_token_logprobs_from_logits",
     "precompute_ref_logprobs",
     "response_span_from_sequences",
     "restore_memory_guard",
+    "restore_mlx_rng_state",
     "sanitize_model_path",
     "save_adapter",
     "save_checkpoint",

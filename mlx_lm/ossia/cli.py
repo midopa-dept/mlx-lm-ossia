@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -108,7 +109,7 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
         "--cache-limit-gb",
         type=float,
         default=1.0,
-        help="Cap MLX buffer cache in GB (default: 1.0) and disable wired memory",
+        help="Cap MLX buffer cache in decimal GB (1e9 bytes, default: 1.0) and disable wired memory",
     )
     p.add_argument(
         "--no-memory-guard",
@@ -123,7 +124,53 @@ def _maybe_apply_memory_guard(args: argparse.Namespace) -> None:
         apply_memory_guard(cache_limit_gb=args.cache_limit_gb, wired_limit_mb=0)
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra, rb = a.resolve(), b.resolve()
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _validate_cli_checkpoint_and_paths(args: argparse.Namespace) -> None:
+    max_hours = getattr(args, "max_hours", None)
+    save_every = getattr(args, "save_every_steps", 0)
+    ckpt_dir = getattr(args, "checkpoint_dir", None)
+    ref_cache = getattr(args, "ref_cache", None)
+
+    if max_hours is not None:
+        if not math.isfinite(max_hours) or max_hours < 0.0:
+            raise ValueError(
+                f"--max-hours must be a finite number >= 0, got {max_hours!r}"
+            )
+    if save_every < 0:
+        raise ValueError(f"--save-every-steps must be >= 0, got {save_every!r}")
+    if (max_hours is not None or save_every > 0) and ckpt_dir is None:
+        raise ValueError(
+            "--checkpoint-dir is required when --max-hours or --save-every-steps is specified."
+        )
+
+    out_path = Path(args.output)
+    if ckpt_dir is not None:
+        ckpt_path = Path(ckpt_dir)
+        if _paths_overlap(out_path, ckpt_path):
+            raise ValueError(
+                "--output and --checkpoint-dir must be disjoint directories "
+                f"(got output={args.output!r}, checkpoint_dir={ckpt_dir!r})."
+            )
+    if ref_cache is not None:
+        ref_path = Path(ref_cache)
+        if _paths_overlap(out_path, ref_path):
+            raise ValueError(
+                "--ref-cache must not overlap with --output "
+                f"(got ref_cache={ref_cache!r}, output={args.output!r})."
+            )
+        if ckpt_dir is not None and _paths_overlap(Path(ckpt_dir), ref_path):
+            raise ValueError(
+                "--ref-cache must not overlap with --checkpoint-dir "
+                f"(got ref_cache={ref_cache!r}, checkpoint_dir={ckpt_dir!r})."
+            )
+
+
 def _cmd_dpo(args: argparse.Namespace) -> int:
+    _validate_cli_checkpoint_and_paths(args)
     _maybe_apply_memory_guard(args)
     bits = None if args.bits == 0 else args.bits
     model, tokenizer, _ = load_quantized_model(
@@ -135,6 +182,7 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
         dropout=0.0,
         num_layers=args.num_layers,
     )
+    mx.random.seed(args.seed)
     apply_lora(model, lora_cfg)
     if args.grad_checkpoint:
         enable_grad_checkpoint(model)
@@ -143,7 +191,6 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
     pairs = build_preference_pairs(records, tokenizer, max_seq_len=args.max_seq_len)
     cfg = DPOConfig(
         beta=args.beta,
-        rpo_alpha=args.rpo_alpha,
         learning_rate=args.lr,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum,
@@ -151,6 +198,7 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         split_backward=not args.no_split_backward,
         seed=args.seed,
+        rpo_alpha=args.rpo_alpha,
         ref_cache_path=args.ref_cache,
         checkpoint_dir=args.checkpoint_dir,
         save_every_steps=args.save_every_steps,
@@ -159,11 +207,13 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
     )
 
     def _log(m: StepMetrics) -> None:
+        dc = f"{m.chosen_delta:+.2f}" if m.chosen_delta is not None else "N/A"
+        dr = f"{m.rejected_delta:+.2f}" if m.rejected_delta is not None else "N/A"
         print(
             f"[dpo step {m.step:03d}] loss={m.loss:.4f} margin={m.margin:+.4f} "
-            f"dc={m.chosen_delta:+.2f} dr={m.rejected_delta:+.2f} "
+            f"dc={dc} dr={dr} "
             f"acc={m.accuracy:.2f} gnorm={m.grad_norm:.3f} tok/s={m.tokens_per_s:.1f} "
-            f"peak={m.peak_memory_gb:.3f}GB"
+            f"peak={m.peak_memory_gb:.3f}GiB"
         )
 
     res = train_dpo(model, pairs, cfg, on_step=_log, lora_config=lora_cfg)
@@ -173,16 +223,21 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
         lora_cfg,
         extra_config={"trainer": "dpo", "model_path": str(args.model)},
     )
+    global_step = res.steps[-1].step if res.steps else res.resumed_from_step
+    tag = "dpo paused" if res.stopped_at_deadline else "dpo done"
     print(
-        f"[dpo done] steps={len(res.steps)} init_loss={res.initial_loss:.4f} "
-        f"final_loss={res.final_loss:.4f} final_margin={res.final_margin:+.4f} "
-        f"peak={res.peak_memory_gb:.3f}GB ref_precompute={res.ref_precompute_time_s:.2f}s "
+        f"[{tag}] exit_reason={res.exit_reason} step={global_step} "
+        f"new_steps={len(res.steps)} generation={res.saved_generation or 'none'} "
+        f"init_loss={res.initial_loss:.4f} final_loss={res.final_loss:.4f} "
+        f"final_margin={res.final_margin:+.4f} peak={res.peak_memory_gb:.3f}GiB "
+        f"ref_precompute={res.ref_precompute_time_s:.2f}s "
         f"train={res.total_time_s:.2f}s saved={args.output}"
     )
     return 0
 
 
 def _cmd_simpo(args: argparse.Namespace) -> int:
+    _validate_cli_checkpoint_and_paths(args)
     _maybe_apply_memory_guard(args)
     bits = None if args.bits == 0 else args.bits
     model, tokenizer, _ = load_quantized_model(
@@ -194,6 +249,7 @@ def _cmd_simpo(args: argparse.Namespace) -> int:
         dropout=0.0,
         num_layers=args.num_layers,
     )
+    mx.random.seed(args.seed)
     apply_lora(model, lora_cfg)
     if args.grad_checkpoint:
         enable_grad_checkpoint(model)
@@ -220,7 +276,7 @@ def _cmd_simpo(args: argparse.Namespace) -> int:
         print(
             f"[simpo step {m.step:03d}] loss={m.loss:.4f} margin={m.margin:+.4f} "
             f"acc={m.accuracy:.2f} gnorm={m.grad_norm:.3f} tok/s={m.tokens_per_s:.1f} "
-            f"peak={m.peak_memory_gb:.3f}GB"
+            f"peak={m.peak_memory_gb:.3f}GiB"
         )
 
     res = train_simpo(model, pairs, cfg, on_step=_log, lora_config=lora_cfg)
@@ -230,10 +286,14 @@ def _cmd_simpo(args: argparse.Namespace) -> int:
         lora_cfg,
         extra_config={"trainer": "simpo", "model_path": str(args.model)},
     )
+    global_step = res.steps[-1].step if res.steps else res.resumed_from_step
+    tag = "simpo paused" if res.stopped_at_deadline else "simpo done"
     print(
-        f"[simpo done] steps={len(res.steps)} init_loss={res.initial_loss:.4f} "
-        f"final_loss={res.final_loss:.4f} final_margin={res.final_margin:+.4f} "
-        f"peak={res.peak_memory_gb:.3f}GB train={res.total_time_s:.2f}s saved={args.output}"
+        f"[{tag}] exit_reason={res.exit_reason} step={global_step} "
+        f"new_steps={len(res.steps)} generation={res.saved_generation or 'none'} "
+        f"init_loss={res.initial_loss:.4f} final_loss={res.final_loss:.4f} "
+        f"final_margin={res.final_margin:+.4f} peak={res.peak_memory_gb:.3f}GiB "
+        f"train={res.total_time_s:.2f}s saved={args.output}"
     )
     return 0
 
@@ -250,6 +310,7 @@ def _cmd_grpo(args: argparse.Namespace) -> int:
         dropout=0.0,
         num_layers=args.num_layers,
     )
+    mx.random.seed(args.seed)
     apply_lora(model, lora_cfg)
     if args.grad_checkpoint:
         enable_grad_checkpoint(model)
@@ -290,7 +351,7 @@ def _cmd_grpo(args: argparse.Namespace) -> int:
     )
     print(
         f"[grpo done] steps={len(res.steps)} gen_tokens={res.total_generated_tokens} "
-        f"peak={res.peak_memory_gb:.3f}GB total={res.total_time_s:.2f}s saved={args.output}"
+        f"peak={res.peak_memory_gb:.3f}GiB total={res.total_time_s:.2f}s saved={args.output}"
     )
     return 0
 
@@ -319,6 +380,7 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     model, tokenizer, _ = load_quantized_model(
         args.model, bits=bits, group_size=args.group_size_quant
     )
+    mx.random.seed(args.seed)
     apply_lora(model, lora_cfg)
     trainable, total = count_parameters(model)
     summary["trainable_params"] = trainable
@@ -386,6 +448,7 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     model, tokenizer, _ = load_quantized_model(
         args.model, bits=bits, group_size=args.group_size_quant
     )
+    mx.random.seed(args.seed)
     apply_lora(model, lora_cfg)
     if args.grad_checkpoint:
         enable_grad_checkpoint(model)
@@ -450,6 +513,7 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     model, tokenizer, _ = load_quantized_model(
         args.model, bits=bits, group_size=args.group_size_quant
     )
+    mx.random.seed(args.seed)
     apply_lora(model, lora_cfg)
     if args.grad_checkpoint:
         enable_grad_checkpoint(model)
@@ -622,7 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-hours",
         type=float,
         default=None,
-        help="Gracefully checkpoint and exit after N wall-clock hours",
+        help="Soft training-loop wall-clock deadline in hours (requires --checkpoint-dir)",
     )
     p_dpo.set_defaults(func=_cmd_dpo)
 
@@ -660,7 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-hours",
         type=float,
         default=None,
-        help="Gracefully checkpoint and exit after N wall-clock hours",
+        help="Soft training-loop wall-clock deadline in hours (requires --checkpoint-dir)",
     )
     p_simpo.set_defaults(func=_cmd_simpo)
 
