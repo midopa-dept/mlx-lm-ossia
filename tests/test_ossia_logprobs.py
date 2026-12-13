@@ -903,6 +903,133 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
         self.assertEqual(float(mx.abs(z_sum).max().item()), 0.0)
         self.assertEqual(float(mx.abs(z_cnt).max().item()), 0.0)
 
+    def test_all_zero_mask_and_position_varying_masked_vocab_grads_stay_finite(self):
+        # H1a: All-zero mask on LowIdVocabMaskedModel (ID 0-9 = -inf) MUST produce
+        # exact zero logprobs/counts and finite zero gradients on BOTH response_span=None
+        # and explicit non-empty response_span=(0, 2).
+        class LowIdMasked(nn.Module):
+            def __init__(self, base_llama: llama.Model):
+                super().__init__()
+                self.args = base_llama.args
+                self.model = base_llama.model
+                self.lm_head = base_llama.lm_head
+
+            def __call__(self, inputs: mx.array) -> mx.array:
+                logits = self.lm_head(self.model(inputs))
+                vocab_idx = mx.arange(logits.shape[-1])
+                return mx.where(vocab_idx < 10, -mx.inf, logits)
+
+        low_base = _make_tiny_llama(seed=135, tie_word_embeddings=False)
+        apply_lora(low_base, LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1))
+        _perturb_lora_b(low_base, 0.1)
+        low_model = LowIdMasked(low_base)
+
+        z_toks = mx.array([[12, 15, 20]], dtype=mx.int32)
+        z_mask = mx.array([[0.0, 0.0]], dtype=mx.float32)
+
+        for rspan in (None, (0, 2)):
+            with self.subTest(case="all_zero_mask", response_span=rspan):
+                lp, s_lp, cnt = sequence_logprobs(
+                    low_model, z_toks, z_mask, response_span=rspan
+                )
+                mx.eval(lp, s_lp, cnt)
+                self.assertEqual(lp.tolist(), [[0.0, 0.0]])
+                self.assertEqual(s_lp.tolist(), [0.0])
+                self.assertEqual(cnt.tolist(), [0.0])
+
+                _, grads = nn.value_and_grad(
+                    low_model,
+                    lambda m, sp=rspan: mx.sum(
+                        sequence_logprobs(m, z_toks, z_mask, response_span=sp)[1]
+                    ),
+                )(low_model)
+                mx.eval(grads)
+                for k, g in tree_flatten(grads):
+                    self.assertTrue(bool(mx.all(mx.isfinite(g)).item()), k)
+                    self.assertEqual(float(mx.max(mx.abs(g)).item()), 0.0, k)
+
+        # H1b: Position-varying vocabulary masks (even positions mask IDs < 32 to -inf;
+        # odd positions mask IDs >= 32 to -inf) with forbidden inactive targets on BOTH
+        # even and odd positions MUST stay finite and match between full and span paths.
+        class PositionVaryingMaskedModel(nn.Module):
+            def __init__(self, base_llama: llama.Model):
+                super().__init__()
+                self.args = base_llama.args
+                self.model = base_llama.model
+                self.lm_head = base_llama.lm_head
+
+            def __call__(self, inputs: mx.array) -> mx.array:
+                logits = self.lm_head(self.model(inputs))
+                seq_pos = mx.arange(logits.shape[1])[None, :, None]
+                vocab_idx = mx.arange(logits.shape[-1])[None, None, :]
+                even_pos = (seq_pos % 2) == 0
+                forbidden = mx.where(even_pos, vocab_idx < 32, vocab_idx >= 32)
+                return mx.where(forbidden, -mx.inf, logits)
+
+        pv_base = _make_tiny_llama(seed=136, tie_word_embeddings=False)
+        apply_lora(pv_base, LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1))
+        _perturb_lora_b(pv_base, 0.1)
+        pv_model = PositionVaryingMaskedModel(pv_base)
+        self.assertIsNone(split_backbone_and_head(pv_model))
+
+        # Target positions 0..4:
+        #   pos 0 (even, inactive): forbidden id 5 (<32)
+        #   pos 1 (odd,  inactive): forbidden id 50 (>=32)
+        #   pos 2 (even, active):   valid id 40 (>=32)
+        #   pos 3 (odd,  active):   valid id 12 (<32)
+        #   pos 4 (even, row 0 active id 45; row 1 inactive pad id 0 [<32 forbidden!])
+        pv_seqs = [
+            TokenizedSequence(tokens=[1, 5, 50, 40, 12, 45], prompt_len=3),
+            TokenizedSequence(tokens=[1, 3, 55, 41, 14], prompt_len=3),
+        ]
+        pv_toks, pv_mask = collate_sequences(pv_seqs, pad_token_id=0)
+        pv_span = response_span_from_sequences(pv_seqs)
+        self.assertEqual(pv_span, (2, 5))
+
+        pv_lp_full, pv_sum_full, pv_cnt_full = sequence_logprobs(
+            pv_model, pv_toks, pv_mask
+        )
+        pv_lp_span, pv_sum_span, pv_cnt_span = sequence_logprobs(
+            pv_model, pv_toks, pv_mask, response_span=pv_span
+        )
+        mx.eval(
+            pv_lp_full,
+            pv_sum_full,
+            pv_cnt_full,
+            pv_lp_span,
+            pv_sum_span,
+            pv_cnt_span,
+        )
+        self.assertTrue(bool(mx.all(mx.isfinite(pv_lp_full)).item()))
+        self.assertTrue(bool(mx.all(mx.isfinite(pv_sum_full)).item()))
+        self.assertTrue(mx.allclose(pv_lp_full, pv_lp_span, atol=1e-6))
+        self.assertTrue(mx.allclose(pv_sum_full, pv_sum_span, atol=1e-6))
+        self.assertTrue(mx.array_equal(pv_cnt_full, pv_cnt_span))
+
+        _, pv_full_g = nn.value_and_grad(
+            pv_model, lambda m: mx.sum(sequence_logprobs(m, pv_toks, pv_mask)[1])
+        )(pv_model)
+        _, pv_span_g = nn.value_and_grad(
+            pv_model,
+            lambda m: mx.sum(
+                sequence_logprobs(m, pv_toks, pv_mask, response_span=pv_span)[1]
+            ),
+        )(pv_model)
+        mx.eval(pv_full_g, pv_span_g)
+        for (k1, g1), (k2, g2) in zip(tree_flatten(pv_full_g), tree_flatten(pv_span_g)):
+            self.assertEqual(k1, k2)
+            self.assertTrue(bool(mx.all(mx.isfinite(g1)).item()), k1)
+            self.assertTrue(bool(mx.all(mx.isfinite(g2)).item()), k1)
+            self.assertLess(float(mx.max(mx.abs(g1 - g2)).item()), 1e-6, k1)
+
+        # Empty batch (B=0, T=3) raises ValueError explicitly.
+        with self.assertRaises(ValueError):
+            sequence_logprobs(
+                low_model,
+                mx.zeros((0, 3), dtype=mx.int32),
+                mx.zeros((0, 2), dtype=mx.float32),
+            )
+
     def test_apply_memory_guard_and_cli_flag(self):
         # Argument validation occurs BEFORE any global mutation (C11).
         with (

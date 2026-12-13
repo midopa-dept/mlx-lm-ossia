@@ -1558,6 +1558,98 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             self.assertEqual(s_res.exit_reason, "max_steps")
             self.assertIsNotNone(s_res.saved_generation)
 
+    def test_adamw_missing_or_corrupted_learning_rate_rejected_preserving_latest(self):
+        # H2: Required 'learning_rate' scalar key MUST be validated independently of
+        # live optimizer.state for both fixed-LR and scheduled-LR AdamW!
+        lora_cfg = LoRAConfig(rank=4, scale=2.0, dropout=0.0, num_layers=-1)
+
+        for label, lr_spec in (
+            ("fixed_lr", lambda: 1e-3),
+            ("scheduled_lr", lambda: optim.cosine_decay(1e-3, 10)),
+        ):
+            with self.subTest(optimizer_kind=label):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    ckpt_dir = Path(tmpdir) / f"ckpt_{label}"
+                    model = _make_tiny_llama(seed=430)
+                    mx.random.seed(431)
+                    apply_lora(model, lora_cfg)
+                    opt = optim.AdamW(
+                        learning_rate=lr_spec(),
+                        weight_decay=0.01,
+                        bias_correction=True,
+                    )
+                    _step_optimizer_once(model, opt)
+
+                    st1 = CheckpointState(
+                        algorithm="dpo", step=1, epoch=0, sample_index=1
+                    )
+                    save_checkpoint(ckpt_dir, model, opt, st1, lora_config=lora_cfg)
+                    latest_bytes_before = (ckpt_dir / "LATEST").read_bytes()
+                    gen1_name = st1.generation
+                    step1_adapters = {
+                        k: mx.array(v)
+                        for k, v in tree_flatten(model.trainable_parameters())
+                    }
+                    step1_opt = {k: mx.array(v) for k, v in tree_flatten(opt.state)}
+                    mx.eval(step1_adapters, step1_opt)
+
+                    # Pop 'learning_rate' from live opt.state -> MUST reject before
+                    # creating any generation or modifying LATEST!
+                    saved_lr = opt.state.pop("learning_rate")
+                    with self.assertRaises(ValueError):
+                        save_checkpoint(
+                            ckpt_dir,
+                            model,
+                            opt,
+                            CheckpointState(
+                                algorithm="dpo", step=1, epoch=0, sample_index=1
+                            ),
+                            lora_config=lora_cfg,
+                        )
+                    self.assertEqual(
+                        (ckpt_dir / "LATEST").read_bytes(), latest_bytes_before
+                    )
+
+                    # Non-scalar, wrong-dtype, and non-finite learning_rate all rejected!
+                    for bad_lr in (
+                        mx.array([1e-3], dtype=mx.float32),
+                        mx.array(1e-3, dtype=mx.float16),
+                        mx.array(float("nan"), dtype=mx.float32),
+                    ):
+                        opt.state["learning_rate"] = bad_lr
+                        with self.assertRaises(ValueError):
+                            save_checkpoint(
+                                ckpt_dir,
+                                model,
+                                opt,
+                                CheckpointState(
+                                    algorithm="dpo", step=1, epoch=0, sample_index=1
+                                ),
+                                lora_config=lora_cfg,
+                            )
+                        self.assertEqual(
+                            (ckpt_dir / "LATEST").read_bytes(), latest_bytes_before
+                        )
+                    opt.state["learning_rate"] = saved_lr
+
+                    # Existing generation 1 STILL reloads cleanly onto a fresh AdamW!
+                    self.assertEqual(peek_checkpoint(ckpt_dir).generation, gen1_name)
+                    fresh_model = _make_tiny_llama(seed=430)
+                    mx.random.seed(999)
+                    apply_lora(fresh_model, lora_cfg)
+                    fresh_opt = optim.AdamW(
+                        learning_rate=lr_spec(),
+                        weight_decay=0.01,
+                        bias_correction=True,
+                    )
+                    loaded = load_checkpoint(ckpt_dir, fresh_model, fresh_opt)
+                    self.assertEqual(loaded.step, 1)
+                    self.assertEqual(loaded.generation, gen1_name)
+                    for k, v in tree_flatten(fresh_model.trainable_parameters()):
+                        self.assertTrue(mx.array_equal(v, step1_adapters[k]))
+                    for k, v in tree_flatten(fresh_opt.state):
+                        self.assertTrue(mx.array_equal(v, step1_opt[k]))
+
 
 if __name__ == "__main__":
     unittest.main()

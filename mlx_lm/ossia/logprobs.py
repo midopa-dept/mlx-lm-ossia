@@ -177,23 +177,20 @@ def per_token_logprobs_from_logits(
     )
 
 
-def _safe_masked_targets(targets: mx.array, active: mx.array) -> mx.array:
-    """Replace inactive target IDs with a guaranteed active target ID.
+def _safe_masked_targets(
+    logits: mx.array, targets: mx.array, active: mx.array
+) -> mx.array:
+    """Replace inactive target IDs with each position's finite argmax index.
 
-    Prevents Metal ``CrossEntropyVJP`` from reconstructing
-    ``lse = (+inf) + (-inf) = NaN`` when an inactive (masked-out) position
-    points to a ``-inf``-masked dummy vocabulary entry (whether high or low ID).
-    Zero ``[B, L, V]`` allocations, zero host syncs, and ``mx.compile``-safe.
+    Prevents Metal ``CrossEntropyVJP`` from forming ``(+inf) - (+inf) = NaN``
+    when an inactive (masked-out) position points to a ``-inf``-masked dummy
+    vocabulary entry—including all-zero masks, low-ID masking (ID 0 masked),
+    and position-dependent vocabulary masks. Zero ``[B, L, V]`` write
+    allocations, zero host syncs, and ``mx.compile``-safe.
     """
     targets_i32 = targets.astype(mx.int32)
-    flat_active = active.reshape(-1)
-    flat_targets = targets_i32.reshape(-1)
-    has_active = mx.any(flat_active)
-    first_idx = mx.argmax(flat_active.astype(mx.int32))
-    fallback_id = mx.where(
-        has_active, flat_targets[first_idx], mx.array(0, dtype=mx.int32)
-    )
-    return mx.where(active, targets_i32, fallback_id)
+    fallback_ids = mx.stop_gradient(mx.argmax(logits, axis=-1)).astype(mx.int32)
+    return mx.where(active, targets_i32, fallback_ids)
 
 
 def _is_exact_shipped_class(cls: type, allowed: frozenset[tuple[str, str]]) -> bool:
@@ -313,9 +310,10 @@ def sequence_logprobs(
           - ``sum_logps``: ``[B]`` float32
           - ``token_counts``: ``[B]`` float32
     """
-    if tokens.ndim != 2 or int(tokens.shape[1]) < 2:
+    if tokens.ndim != 2 or int(tokens.shape[0]) < 1 or int(tokens.shape[1]) < 2:
         raise ValueError(
-            f"tokens must have shape [B, T] with T >= 2, got {tuple(tokens.shape)}."
+            f"tokens must have shape [B, T] with B >= 1 and T >= 2, "
+            f"got {tuple(tokens.shape)}."
         )
     inputs = tokens[:, :-1]
     targets = tokens[:, 1:].astype(mx.int32)
@@ -347,7 +345,9 @@ def sequence_logprobs(
 
         span_mask = mask[:, start:end]
         active_span = span_mask > 0.0
-        safe_span_targets = _safe_masked_targets(targets[:, start:end], active_span)
+        safe_span_targets = _safe_masked_targets(
+            logits_span, targets[:, start:end], active_span
+        )
         span_logps = per_token_logprobs_from_logits(logits_span, safe_span_targets)
         safe_span_mask = mx.where(active_span, span_mask, 0.0)
         masked_span = mx.where(active_span, span_logps, 0.0) * safe_span_mask
@@ -361,7 +361,7 @@ def sequence_logprobs(
 
     logits = model(inputs)
     active = mask > 0.0
-    safe_targets = _safe_masked_targets(targets, active)
+    safe_targets = _safe_masked_targets(logits, targets, active)
     token_logps = per_token_logprobs_from_logits(logits, safe_targets)
     safe_mask = mx.where(active, mask, 0.0)
     masked_logps = mx.where(active, token_logps, 0.0) * safe_mask
@@ -731,10 +731,11 @@ def precompute_ref_logprobs(
     memory overhead during training and halving per-step forward compute. Set
     ``disable_lora=False`` when an already-loaded SFT adapter serves as ``pi_ref``.
 
-    When ``cache_path`` is provided, checks for a version-2 hash- and
-    payload-digest-verified cache bound to base weights, active adapters, scales,
-    mode, and tokenized pairs before running forward passes. Refuses to cache
-    stochastic passes (``eval_mode=False`` with nonzero LoRA dropout).
+    When ``cache_path`` is provided, checks for a version-3 hash- and
+    payload-digest-verified cache bound to base config/quantization/weights,
+    active adapters, scales, mode, and tokenized pairs before running forward
+    passes. Refuses to cache stochastic passes (``eval_mode=False`` with any
+    active dropout module).
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")

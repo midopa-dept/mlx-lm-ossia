@@ -538,10 +538,13 @@ def _expected_optimizer_schema(
 ) -> dict[str, mx.array]:
     prev_state = optimizer._state
     prev_initialized = bool(getattr(optimizer, "_initialized", False))
-    # Derive top-level scalar schema independently of potentially corrupted live state.
-    fresh_scalars: dict[str, mx.array] = {"step": mx.array(0, dtype=mx.uint64)}
-    if "learning_rate" in prev_state:
-        fresh_scalars["learning_rate"] = mx.array(0.0, dtype=mx.float32)
+    # Derive required top-level scalar schema independently of live
+    # optimizer._state so missing or corrupted keys (e.g. popped
+    # 'learning_rate' or wrong 'step' dtype) can never weaken validation.
+    fresh_scalars: dict[str, mx.array] = {
+        "step": mx.array(0, dtype=mx.uint64),
+        "learning_rate": mx.array(0.0, dtype=mx.float32),
+    }
     for sched_name in getattr(optimizer, "_schedulers", {}):
         fresh_scalars[sched_name] = mx.array(0.0, dtype=mx.float32)
     optimizer._state = fresh_scalars

@@ -209,8 +209,11 @@ post-training formulations aimed at 16 GiB unified memory:
 
 1. **Fused float32 per-token log-probabilities (`-mx.fast.cross_entropy`)**:
    returns float32 `log P(target | prefix)` without materializing a full
-   `[B, L, V]` float32 `log_softmax` tensor, and guards masked positions via
-   `mx.where` to avoid `0 * (-inf) = NaN` on masked-vocabulary architectures.
+   `[B, L, V]` float32 `log_softmax` tensor, replaces inactive target indices
+   with each position's finite `argmax(logits)` (via `mx.stop_gradient`) before
+   cross-entropy so Metal backward stays finite even on all-zero masks or
+   position-dependent `-inf`-masked vocabularies, and guards masked outputs via
+   `mx.where` to avoid `0 * (-inf) = NaN`.
    Unit tests verify parity against float32 `log_softmax` within a `1e-5`
    tolerance on Metal GPU and float32 CPU, while reduced-precision CPU
    (`float16`/`bfloat16`) accumulates in reduced precision; numerical accuracy
@@ -229,10 +232,11 @@ post-training formulations aimed at 16 GiB unified memory:
    post-processing—fall back automatically to full `model(inputs)`.
 3. **Chunked Gated DeltaNet training path (`mlx_lm.layers.recurrent`)**:
    replaces the token-by-token backward loop on the `use_kernel=False` training
-   branch (unmasked scalar-gated inputs with `T > 1`, such as `qwen3_5` and
-   `qwen3_next`) with a differentiable `chunk_size=64` recurrence using float32
-   local intra-chunk decay sums and forward substitution for `(I + A)^{-1}` on
-   finite real inputs. Local segment sums prevent float32 prefix-subtraction
+   branch when `mask is None`, `lower_bound is None`, `allow_neg_eigval=False`,
+   `T > 1`, and inputs use standard scalar per-head gates (`a` rank-3, `beta`
+   rank-3, `A_log`/`dt_bias` rank-1, as in `qwen3_5` and `qwen3_next`) with a
+   differentiable `chunk_size=64` recurrence using float32 local intra-chunk
+   decay sums and forward substitution for `(I + A)^{-1}` on finite real inputs. Local segment sums prevent float32 prefix-subtraction
    cancellation on extreme negative log-decays, and forward substitution avoids
    Neumann power-series error on repeated keys when decay and `beta` approach
    1. Chunking reduces sequential recurrence state boundaries from `T` to
@@ -295,8 +299,14 @@ post-training formulations aimed at 16 GiB unified memory:
    immutable `gen-<step>-<id>/` directory with per-file SHA-256 manifests and
    MLX RNG state, fsyncs payloads, and atomically swaps a single `LATEST`
    pointer so prior generations remain intact if a save is interrupted. On
-   resume, all digests, dataset/reference/base/config/LoRA identities, and
-   exact adapter/optimizer schemas are verified before mutating live state.
+   resume via a checkpoint root (`LATEST`), the pointer's `state_sha256` and
+   step are checked against `state.json` (loading a direct generation directory
+   verifies `state.json` and payload manifests directly without a `LATEST`
+   pointer), followed by base/dataset/config/LoRA identities, file digests, and
+   exact adapter/optimizer schemas before mutating live state (resuming an
+   already-completed DPO run without pre-attached reference logprobs skips
+   costly reference recomputation and its `ref_digest` check while still
+   validating all other digests and tensors).
    `--max-hours` is a soft training-loop deadline: timing starts after
    reference precomputation and checkpoint restore, and is checked after each
    completed optimizer step with work remaining (so `--max-hours 0` runs one
