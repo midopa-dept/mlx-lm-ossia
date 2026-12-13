@@ -143,6 +143,7 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
     pairs = build_preference_pairs(records, tokenizer, max_seq_len=args.max_seq_len)
     cfg = DPOConfig(
         beta=args.beta,
+        rpo_alpha=args.rpo_alpha,
         learning_rate=args.lr,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum,
@@ -150,16 +151,22 @@ def _cmd_dpo(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         split_backward=not args.no_split_backward,
         seed=args.seed,
+        ref_cache_path=args.ref_cache,
+        checkpoint_dir=args.checkpoint_dir,
+        save_every_steps=args.save_every_steps,
+        resume_from=args.resume_from,
+        max_hours=args.max_hours,
     )
 
     def _log(m: StepMetrics) -> None:
         print(
             f"[dpo step {m.step:03d}] loss={m.loss:.4f} margin={m.margin:+.4f} "
+            f"dc={m.chosen_delta:+.2f} dr={m.rejected_delta:+.2f} "
             f"acc={m.accuracy:.2f} gnorm={m.grad_norm:.3f} tok/s={m.tokens_per_s:.1f} "
             f"peak={m.peak_memory_gb:.3f}GB"
         )
 
-    res = train_dpo(model, pairs, cfg, on_step=_log)
+    res = train_dpo(model, pairs, cfg, on_step=_log, lora_config=lora_cfg)
     save_adapter(
         model,
         args.output,
@@ -203,6 +210,10 @@ def _cmd_simpo(args: argparse.Namespace) -> int:
         max_steps=args.max_steps,
         split_backward=not args.no_split_backward,
         seed=args.seed,
+        checkpoint_dir=args.checkpoint_dir,
+        save_every_steps=args.save_every_steps,
+        resume_from=args.resume_from,
+        max_hours=args.max_hours,
     )
 
     def _log(m: StepMetrics) -> None:
@@ -212,7 +223,7 @@ def _cmd_simpo(args: argparse.Namespace) -> int:
             f"peak={m.peak_memory_gb:.3f}GB"
         )
 
-    res = train_simpo(model, pairs, cfg, on_step=_log)
+    res = train_simpo(model, pairs, cfg, on_step=_log, lora_config=lora_cfg)
     save_adapter(
         model,
         args.output,
@@ -569,10 +580,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_dpo = sub.add_parser("dpo", help="Train LoRA adapter with offline DPO")
+    p_dpo = sub.add_parser("dpo", help="Train LoRA adapter with offline DPO / RPO")
     _add_common_model_args(p_dpo)
     p_dpo.add_argument("--data", required=True, help="JSONL preference dataset")
     p_dpo.add_argument("--beta", type=float, default=0.1)
+    p_dpo.add_argument(
+        "--rpo-alpha",
+        type=float,
+        default=0.0,
+        help="Weight on chosen per-token NLL loss (0.0 = standard DPO, >0 = RPO)",
+    )
     p_dpo.add_argument("--lr", type=float, default=5e-5)
     p_dpo.add_argument("--batch-size", type=int, default=1)
     p_dpo.add_argument("--grad-accum", type=int, default=1)
@@ -580,6 +597,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_dpo.add_argument("--max-steps", type=int, default=None)
     p_dpo.add_argument("--max-seq-len", type=int, default=1024)
     p_dpo.add_argument("--no-split-backward", action="store_true")
+    p_dpo.add_argument(
+        "--ref-cache",
+        default=None,
+        help="Optional path to hash-verified reference log-prob cache JSON",
+    )
+    p_dpo.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Optional directory for resumable training checkpoints",
+    )
+    p_dpo.add_argument(
+        "--save-every-steps",
+        type=int,
+        default=0,
+        help="Save resumable checkpoint every N steps (0 disables periodic saves)",
+    )
+    p_dpo.add_argument(
+        "--resume-from",
+        default=None,
+        help="Resume training state from an existing checkpoint directory",
+    )
+    p_dpo.add_argument(
+        "--max-hours",
+        type=float,
+        default=None,
+        help="Gracefully checkpoint and exit after N wall-clock hours",
+    )
     p_dpo.set_defaults(func=_cmd_dpo)
 
     p_simpo = sub.add_parser(
@@ -596,6 +640,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_simpo.add_argument("--max-steps", type=int, default=None)
     p_simpo.add_argument("--max-seq-len", type=int, default=1024)
     p_simpo.add_argument("--no-split-backward", action="store_true")
+    p_simpo.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Optional directory for resumable training checkpoints",
+    )
+    p_simpo.add_argument(
+        "--save-every-steps",
+        type=int,
+        default=0,
+        help="Save resumable checkpoint every N steps (0 disables periodic saves)",
+    )
+    p_simpo.add_argument(
+        "--resume-from",
+        default=None,
+        help="Resume training state from an existing checkpoint directory",
+    )
+    p_simpo.add_argument(
+        "--max-hours",
+        type=float,
+        default=None,
+        help="Gracefully checkpoint and exit after N wall-clock hours",
+    )
     p_simpo.set_defaults(func=_cmd_simpo)
 
     p_grpo = sub.add_parser("grpo", help="Train LoRA adapter with verifier-hooked GRPO")

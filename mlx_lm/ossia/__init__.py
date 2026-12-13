@@ -6,6 +6,7 @@ from typing import Optional
 
 from ..tuner.trainer import grad_checkpoint
 from ..tuner.utils import disable_adapters
+from .checkpoint import CheckpointState, load_checkpoint, save_checkpoint
 from .data import (
     build_preference_pairs,
     encode_prompt,
@@ -47,10 +48,13 @@ from .logprobs import (
     attach_ref_logprobs,
     build_response_mask,
     collate_sequences,
+    compute_ref_cache_hash,
+    load_ref_logprobs_cache,
     mean_logprobs,
     per_token_logprobs_from_logits,
     precompute_ref_logprobs,
     response_span_from_sequences,
+    save_ref_logprobs_cache,
     sequence_logprobs,
     split_backbone_and_head,
 )
@@ -73,6 +77,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 __all__ = [
+    "CheckpointState",
     "DPOConfig",
     "GRPOConfig",
     "GRPOStepMetrics",
@@ -93,6 +98,7 @@ __all__ = [
     "build_response_mask",
     "collate_sequences",
     "compute_group_advantages",
+    "compute_ref_cache_hash",
     "count_parameters",
     "disable_adapters",
     "dpo_loss_and_metrics",
@@ -105,8 +111,10 @@ __all__ = [
     "grad_checkpoint",
     "grpo_sequence_loss",
     "json_answer_verifier",
+    "load_checkpoint",
     "load_jsonl",
     "load_quantized_model",
+    "load_ref_logprobs_cache",
     "load_verifier",
     "main",
     "mean_logprobs",
@@ -115,6 +123,8 @@ __all__ = [
     "response_span_from_sequences",
     "sanitize_model_path",
     "save_adapter",
+    "save_checkpoint",
+    "save_ref_logprobs_cache",
     "schulman_k3_kl",
     "sequence_logprobs",
     "simpo_loss_and_metrics",

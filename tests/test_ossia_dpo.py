@@ -16,6 +16,7 @@ from mlx_lm.ossia import (
     TokenizedSequence,
     apply_lora,
     collate_sequences,
+    dpo_loss_and_metrics,
     dpo_step_grads_joint,
     dpo_step_grads_split,
     enable_grad_checkpoint,
@@ -24,6 +25,7 @@ from mlx_lm.ossia import (
     train_dpo,
     train_simpo,
 )
+from mlx_lm.ossia.cli import build_parser
 from mlx_lm.tuner.utils import _is_lora_adapter
 
 
@@ -274,6 +276,158 @@ class TestOssiaDPOAndSimPO(unittest.TestCase):
                 ),
             )
         self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
+
+    def test_rpo_alpha_zero_identity_and_positive_nll_and_deltas(self):
+        pi_w = mx.array([-6.0, -4.0], dtype=mx.float32)
+        pi_l = mx.array([-8.0, -5.0], dtype=mx.float32)
+        ref_w = mx.array([-5.0, -4.5], dtype=mx.float32)
+        ref_l = mx.array([-7.5, -4.0], dtype=mx.float32)
+        mean_w = mx.array([-1.5, -1.0], dtype=mx.float32)
+
+        loss0, m0 = dpo_loss_and_metrics(
+            pi_w,
+            pi_l,
+            ref_w,
+            ref_l,
+            beta=0.1,
+            rpo_alpha=0.0,
+            policy_chosen_mean_logps=mean_w,
+        )
+        loss_default, m_default = dpo_loss_and_metrics(
+            pi_w, pi_l, ref_w, ref_l, beta=0.1
+        )
+        loss_rpo, m_rpo = dpo_loss_and_metrics(
+            pi_w,
+            pi_l,
+            ref_w,
+            ref_l,
+            beta=0.1,
+            rpo_alpha=0.5,
+            policy_chosen_mean_logps=mean_w,
+        )
+        mx.eval(loss0, m0, loss_default, m_default, loss_rpo, m_rpo)
+
+        # rpo_alpha=0 is exact identity with standard DPO
+        self.assertAlmostEqual(
+            float(loss0.item()), float(loss_default.item()), delta=1e-6
+        )
+        # chosen_delta and rejected_delta match mean(policy - ref)
+        self.assertAlmostEqual(
+            float(m0["chosen_delta"].item()),
+            float(mx.mean(pi_w - ref_w).item()),
+            delta=1e-6,
+        )
+        self.assertAlmostEqual(
+            float(m0["rejected_delta"].item()),
+            float(mx.mean(pi_l - ref_l).item()),
+            delta=1e-6,
+        )
+        # rpo_alpha > 0 adds rpo_alpha * mean(-policy_chosen_mean_logps)
+        expected_nll = float(mx.mean(-mean_w).item())
+        self.assertAlmostEqual(
+            float(m_rpo["nll_loss"].item()), expected_nll, delta=1e-6
+        )
+        self.assertAlmostEqual(
+            float(loss_rpo.item()),
+            float(loss0.item()) + 0.5 * expected_nll,
+            delta=1e-5,
+        )
+
+        with self.assertRaises(ValueError):
+            dpo_loss_and_metrics(pi_w, pi_l, ref_w, ref_l, rpo_alpha=-0.1)
+
+        # Split vs joint gradient parity with rpo_alpha > 0 across length_normalize
+        pairs = _make_pairs()
+        c_toks, c_mask = collate_sequences([p.chosen for p in pairs])
+        r_toks, r_mask = collate_sequences([p.rejected for p in pairs])
+        ref_w3 = mx.array([-10.5, -8.2, -11.0], dtype=mx.float32)
+        ref_l3 = mx.array([-12.1, -9.0, -9.5], dtype=mx.float32)
+
+        for length_normalize in (False, True):
+            with self.subTest(length_normalize=length_normalize):
+                model = _make_tiny_llama(seed=215)
+                apply_lora(
+                    model, LoRAConfig(rank=4, scale=2.0, dropout=0.0, num_layers=-1)
+                )
+                for _, m in model.named_modules():
+                    if _is_lora_adapter(m):
+                        m.lora_b = mx.random.normal(m.lora_b.shape) * 0.05
+                mx.eval(model.trainable_parameters())
+
+                model.train()
+                j_loss, j_m, j_g = dpo_step_grads_joint(
+                    model,
+                    c_toks,
+                    c_mask,
+                    r_toks,
+                    r_mask,
+                    ref_w3,
+                    ref_l3,
+                    beta=0.15,
+                    label_smoothing=0.05,
+                    length_normalize=length_normalize,
+                    rpo_alpha=0.75,
+                )
+                s_loss, s_m, s_g = dpo_step_grads_split(
+                    model,
+                    c_toks,
+                    c_mask,
+                    r_toks,
+                    r_mask,
+                    ref_w3,
+                    ref_l3,
+                    beta=0.15,
+                    label_smoothing=0.05,
+                    length_normalize=length_normalize,
+                    rpo_alpha=0.75,
+                )
+                mx.eval(j_loss, j_m, j_g, s_loss, s_m, s_g)
+                self.assertAlmostEqual(
+                    float(j_loss.item()), float(s_loss.item()), delta=1e-5
+                )
+                for key in ("chosen_delta", "rejected_delta", "nll_loss", "margin"):
+                    self.assertAlmostEqual(
+                        float(j_m[key].item()), float(s_m[key].item()), delta=1e-5
+                    )
+                for (k1, g1), (k2, g2) in zip(tree_flatten(j_g), tree_flatten(s_g)):
+                    self.assertEqual(k1, k2)
+                    self.assertLess(float(mx.max(mx.abs(g1 - g2)).item()), 1e-4, k1)
+
+        # CLI --rpo-alpha parses cleanly and StepMetrics records deltas during train_dpo
+        parser = build_parser()
+        parsed = parser.parse_args(
+            [
+                "dpo",
+                "--model",
+                "org/model",
+                "--data",
+                "d.jsonl",
+                "--output",
+                "out",
+                "--rpo-alpha",
+                "1.0",
+            ]
+        )
+        self.assertEqual(parsed.rpo_alpha, 1.0)
+
+        rpo_model = _make_tiny_llama(seed=216)
+        apply_lora(rpo_model, LoRAConfig(rank=4, scale=2.0, dropout=0.0, num_layers=-1))
+        res = train_dpo(
+            rpo_model,
+            pairs,
+            DPOConfig(
+                beta=0.2,
+                rpo_alpha=1.0,
+                learning_rate=5e-3,
+                batch_size=3,
+                epochs=4,
+                split_backward=True,
+            ),
+        )
+        self.assertEqual(len(res.steps), 4)
+        self.assertLess(res.final_loss, res.initial_loss)
+        self.assertGreater(res.steps[-1].chosen_delta, 0.0)
+        self.assertGreater(res.steps[-1].nll_loss, 0.0)
 
 
 if __name__ == "__main__":

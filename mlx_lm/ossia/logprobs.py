@@ -8,13 +8,23 @@ materializes a full ``[B, L, V]`` float32 ``log_softmax`` tensor.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
+from mlx.utils import tree_flatten
 
-from ..tuner.utils import disable_adapters
+from ..tuner.utils import _is_adapter_param_name, disable_adapters
+
+_REF_CACHE_VERSION = 1
+_ADAPTER_LEAF_NAMES = ("lora_a", "lora_b")
 
 
 @dataclass(slots=True)
@@ -306,6 +316,136 @@ def mean_logprobs(sum_logps: mx.array, token_counts: mx.array) -> mx.array:
     return sum_logps / mx.maximum(token_counts, 1.0)
 
 
+def _auto_model_fingerprint(model: nn.Module, *, disable_lora: bool) -> str:
+    """Build a lightweight deterministic fingerprint for reference logprob caching."""
+    h = hashlib.sha256()
+    h.update(type(model).__qualname__.encode("utf-8"))
+    h.update(f"|disable_lora={int(disable_lora)}".encode("utf-8"))
+    flat_params = sorted(tree_flatten(model.parameters()), key=lambda kv: kv[0])
+    for name, arr in flat_params:
+        h.update(f"|{name}:{tuple(arr.shape)}:{arr.dtype}".encode("utf-8"))
+        if not disable_lora and _is_adapter_param_name(name, _ADAPTER_LEAF_NAMES):
+            mx.eval(arr)
+            np_arr = np.array(
+                arr.astype(mx.float32) if arr.dtype == mx.bfloat16 else arr,
+                copy=False,
+            )
+            h.update(np_arr.tobytes())
+    return h.hexdigest()
+
+
+def compute_ref_cache_hash(
+    pairs: Sequence[PreferencePair],
+    *,
+    length_normalize: bool = False,
+    disable_lora: bool = True,
+    pad_token_id: int = 0,
+    model_fingerprint: Optional[str] = None,
+) -> str:
+    """Compute a deterministic SHA-256 hash over preference pairs and ref settings."""
+    h = hashlib.sha256()
+    header = json.dumps(
+        {
+            "version": _REF_CACHE_VERSION,
+            "num_pairs": len(pairs),
+            "length_normalize": bool(length_normalize),
+            "disable_lora": bool(disable_lora),
+            "pad_token_id": int(pad_token_id),
+            "model_fingerprint": model_fingerprint or "",
+        },
+        sort_keys=True,
+    )
+    h.update(header.encode("utf-8"))
+    for p in pairs:
+        rec = json.dumps(
+            [
+                p.chosen.prompt_len,
+                p.chosen.tokens,
+                p.rejected.prompt_len,
+                p.rejected.tokens,
+            ],
+            separators=(",", ":"),
+        )
+        h.update(b"\n")
+        h.update(rec.encode("utf-8"))
+    return h.hexdigest()
+
+
+def save_ref_logprobs_cache(
+    cache_path: str | Path,
+    ref_logps: Sequence[tuple[float, float]],
+    *,
+    cache_hash: str,
+    length_normalize: bool = False,
+    disable_lora: bool = True,
+) -> Path:
+    """Atomically persist hash-tagged reference log-probabilities to JSON."""
+    path = Path(cache_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": _REF_CACHE_VERSION,
+        "cache_hash": cache_hash,
+        "num_pairs": len(ref_logps),
+        "length_normalize": bool(length_normalize),
+        "disable_lora": bool(disable_lora),
+        "ref_logprobs": [[float(rc), float(rr)] for rc, rr in ref_logps],
+    }
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, path)
+    return path
+
+
+def load_ref_logprobs_cache(
+    cache_path: str | Path,
+    *,
+    expected_hash: str,
+    expected_count: int,
+    strict: bool = True,
+) -> Optional[list[tuple[float, float]]]:
+    """Load and hash-verify cached reference log-probabilities.
+
+    When ``strict=True``, raises ``ValueError`` on version, hash, count, or
+    finiteness mismatches so stale caches are never silently reused. When
+    ``strict=False``, returns ``None`` on mismatch.
+    """
+    path = Path(cache_path)
+    if not path.is_file():
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+
+    def _mismatch(msg: str) -> Optional[list[tuple[float, float]]]:
+        if strict:
+            raise ValueError(f"Invalid ref logprob cache '{path}': {msg}")
+        return None
+
+    if not isinstance(payload, dict) or payload.get("version") != _REF_CACHE_VERSION:
+        return _mismatch(f"unsupported version {payload.get('version')!r}")
+    if payload.get("cache_hash") != expected_hash:
+        return _mismatch(
+            f"hash mismatch (expected {expected_hash[:12]}, "
+            f"got {str(payload.get('cache_hash'))[:12]})"
+        )
+    entries = payload.get("ref_logprobs")
+    if not isinstance(entries, list) or len(entries) != expected_count:
+        return _mismatch(
+            f"pair count mismatch (expected {expected_count}, "
+            f"got {len(entries) if isinstance(entries, list) else type(entries).__name__})"
+        )
+    out: list[tuple[float, float]] = []
+    for idx, item in enumerate(entries):
+        if not isinstance(item, list) or len(item) != 2:
+            return _mismatch(f"malformed entry at index {idx}")
+        rc, rr = float(item[0]), float(item[1])
+        if not (math.isfinite(rc) and math.isfinite(rr)):
+            return _mismatch(f"non-finite value at index {idx}")
+        out.append((rc, rr))
+    return out
+
+
 def precompute_ref_logprobs(
     model: nn.Module,
     pairs: Sequence[PreferencePair],
@@ -314,18 +454,51 @@ def precompute_ref_logprobs(
     pad_token_id: int = 0,
     disable_lora: bool = True,
     length_normalize: bool = False,
+    cache_path: Optional[str | Path] = None,
+    model_fingerprint: Optional[str] = None,
+    recompute_on_mismatch: bool = False,
+    eval_mode: bool = True,
 ) -> list[tuple[float, float]]:
     """Precompute scalar ``(ref_chosen_logp, ref_rejected_logp)`` for offline DPO.
 
-    Runs once before training in eval/no-grad mode, eliminating reference-model
+    Runs once before training in no-grad mode, eliminating reference-model
     memory overhead during training and halving per-step forward compute. Set
     ``disable_lora=False`` when an already-loaded SFT adapter serves as ``pi_ref``.
+
+    When ``cache_path`` is provided, checks for a hash-verified cache on disk
+    before running forward passes and atomically writes newly computed values.
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
 
+    cache_hash: Optional[str] = None
+    if cache_path is not None:
+        fp = (
+            model_fingerprint
+            if model_fingerprint is not None
+            else _auto_model_fingerprint(model, disable_lora=disable_lora)
+        )
+        cache_hash = compute_ref_cache_hash(
+            pairs,
+            length_normalize=length_normalize,
+            disable_lora=disable_lora,
+            pad_token_id=pad_token_id,
+            model_fingerprint=fp,
+        )
+        cached = load_ref_logprobs_cache(
+            cache_path,
+            expected_hash=cache_hash,
+            expected_count=len(pairs),
+            strict=not recompute_on_mismatch,
+        )
+        if cached is not None:
+            return cached
+
     was_training = model.training
-    model.eval()
+    if eval_mode:
+        model.eval()
+    else:
+        model.train()
     results: list[tuple[float, float]] = []
 
     def _run() -> None:
@@ -370,6 +543,15 @@ def precompute_ref_logprobs(
     finally:
         model.train(was_training)
         mx.clear_cache()
+
+    if cache_path is not None and cache_hash is not None:
+        save_ref_logprobs_cache(
+            cache_path,
+            results,
+            cache_hash=cache_hash,
+            length_normalize=length_normalize,
+            disable_lora=disable_lora,
+        )
 
     return results
 
