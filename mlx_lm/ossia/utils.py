@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -13,6 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+from .. import utils as _mlx_lm_utils
 from ..tuner.trainer import grad_checkpoint
 from ..tuner.utils import _is_adapter_param_name, linear_to_lora_layers
 from ..utils import load, quantize_model
@@ -39,53 +41,120 @@ def sanitize_model_path(model_path: str | Path) -> str:
 def apply_memory_guard(
     cache_limit_gb: Optional[float] = 1.0,
     wired_limit_mb: Optional[int] = 0,
+    *,
+    preserve_wired_limit: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Configure MLX allocator cache and wired-memory limits for unified memory.
 
-    Variable sequence lengths during post-training can grow MLX's allocator
-    buffer cache well beyond active tensor peak memory, inflating OS process
-    footprint on 16GB Apple Silicon systems. Capping the allocator cache (for
-    example ``1.0`` GB) and disabling explicit wired memory (``0`` MB) keeps
-    process footprint close to active memory.
+    Validates all arguments before mutating any global MLX state, rolls back
+    partial changes if a setter fails, and optionally preserves the configured
+    wired limit across ``mlx_lm.generate`` / ``BatchGenerator`` calls so
+    generation rollouts do not temporarily raise wired memory back to the
+    device maximum.
 
     Args:
-        cache_limit_gb: Maximum MLX buffer cache size in GB (base-10 ``1e9``
+        cache_limit_gb: Maximum MLX buffer cache size in decimal GB (``1e9``
             bytes). Pass ``None`` to leave unchanged; ``0`` disables caching.
-        wired_limit_mb: Maximum Metal wired memory in MB (``0`` disables
-            explicit wiring). Applied only when the active default device is
-            Metal GPU; pass ``None`` to leave unchanged.
+        wired_limit_mb: Maximum Metal wired memory in decimal MB (``1e6``
+            bytes; ``0`` disables explicit wiring). Applied only when the
+            active default device is Metal GPU; pass ``None`` to leave
+            unchanged.
+        preserve_wired_limit: When ``True`` (default whenever
+            ``wired_limit_mb`` is not ``None``), prevents
+            ``mlx_lm.utils.maybe_set_recommended_wired_limit()`` from raising
+            the wired limit during generation.
 
     Returns:
-        Dictionary summarizing the applied settings and previous limits.
+        Dictionary summarizing the applied settings, which setters ran, and
+        previous limits for restoration via ``restore_memory_guard``.
     """
+    if cache_limit_gb is not None:
+        if isinstance(cache_limit_gb, bool) or not math.isfinite(cache_limit_gb):
+            raise ValueError(
+                f"cache_limit_gb must be a finite number >= 0, got {cache_limit_gb!r}"
+            )
+        if cache_limit_gb < 0:
+            raise ValueError(f"cache_limit_gb must be >= 0, got {cache_limit_gb}")
+    if wired_limit_mb is not None:
+        if isinstance(wired_limit_mb, bool) or not math.isfinite(wired_limit_mb):
+            raise ValueError(
+                f"wired_limit_mb must be a finite integer >= 0, got {wired_limit_mb!r}"
+            )
+        if wired_limit_mb < 0:
+            raise ValueError(f"wired_limit_mb must be >= 0, got {wired_limit_mb}")
+
+    want_preserve = (
+        (wired_limit_mb is not None)
+        if preserve_wired_limit is None
+        else bool(preserve_wired_limit)
+    )
+
     applied: dict[str, Any] = {
         "cache_limit_gb": cache_limit_gb,
         "wired_limit_mb": wired_limit_mb,
+        "cache_limit_applied": False,
+        "wired_limit_applied": False,
+        "preserve_wired_limit": want_preserve,
+        "prev_preserve_wired_limit": _mlx_lm_utils._PRESERVE_WIRED_LIMIT,
     }
-    if cache_limit_gb is not None:
-        if cache_limit_gb < 0:
-            raise ValueError(f"cache_limit_gb must be >= 0, got {cache_limit_gb}")
-        limit_bytes = int(cache_limit_gb * 1_000_000_000)
-        if hasattr(mx, "set_cache_limit"):
-            applied["prev_cache_limit_bytes"] = mx.set_cache_limit(limit_bytes)
-        applied["cache_limit_bytes"] = limit_bytes
 
-    if wired_limit_mb is not None:
-        if wired_limit_mb < 0:
-            raise ValueError(f"wired_limit_mb must be >= 0, got {wired_limit_mb}")
-        wired_bytes = int(wired_limit_mb) * 1_000_000
-        applied["wired_limit_bytes"] = wired_bytes
-        if (
-            hasattr(mx, "set_wired_limit")
-            and mx.default_device() == mx.gpu
-            and mx.metal.is_available()
-        ):
-            applied["prev_wired_limit_bytes"] = mx.set_wired_limit(wired_bytes)
-            applied["wired_limit_applied"] = True
-        else:
-            applied["wired_limit_applied"] = False
+    cache_mutated = False
+    prev_cache: Optional[int] = None
+    wired_mutated = False
+    prev_wired: Optional[int] = None
+
+    try:
+        if cache_limit_gb is not None and hasattr(mx, "set_cache_limit"):
+            limit_bytes = int(cache_limit_gb * 1_000_000_000)
+            prev_cache = mx.set_cache_limit(limit_bytes)
+            cache_mutated = True
+            applied["cache_limit_bytes"] = limit_bytes
+            applied["prev_cache_limit_bytes"] = prev_cache
+            applied["cache_limit_applied"] = True
+
+        if wired_limit_mb is not None:
+            wired_bytes = int(wired_limit_mb) * 1_000_000
+            if (
+                hasattr(mx, "set_wired_limit")
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+            ):
+                prev_wired = mx.set_wired_limit(wired_bytes)
+                wired_mutated = True
+                applied["wired_limit_bytes"] = wired_bytes
+                applied["prev_wired_limit_bytes"] = prev_wired
+                applied["wired_limit_applied"] = True
+
+        _mlx_lm_utils._PRESERVE_WIRED_LIMIT = want_preserve
+    except Exception:
+        if wired_mutated and prev_wired is not None:
+            mx.set_wired_limit(prev_wired)
+        if cache_mutated and prev_cache is not None:
+            mx.set_cache_limit(prev_cache)
+        _mlx_lm_utils._PRESERVE_WIRED_LIMIT = applied["prev_preserve_wired_limit"]
+        raise
 
     return applied
+
+
+def restore_memory_guard(state: dict[str, Any]) -> None:
+    """Restore MLX cache/wired limits and preservation flag from ``apply_memory_guard``."""
+    if "prev_preserve_wired_limit" in state:
+        _mlx_lm_utils._PRESERVE_WIRED_LIMIT = bool(state["prev_preserve_wired_limit"])
+    if (
+        state.get("wired_limit_applied")
+        and "prev_wired_limit_bytes" in state
+        and hasattr(mx, "set_wired_limit")
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+    ):
+        mx.set_wired_limit(int(state["prev_wired_limit_bytes"]))
+    if (
+        state.get("cache_limit_applied")
+        and "prev_cache_limit_bytes" in state
+        and hasattr(mx, "set_cache_limit")
+    ):
+        mx.set_cache_limit(int(state["prev_cache_limit_bytes"]))
 
 
 @dataclass(slots=True)

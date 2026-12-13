@@ -163,6 +163,13 @@ def gated_delta_chunked(
     chunk boundary states sequentially (``ceil(T / chunk_size)`` steps instead
     of ``T`` steps). All operations are standard differentiable MLX ops.
 
+    Domain:
+      - ``log_g`` should contain finite non-positive log-decay values (as
+        produced by ``-exp(A_log) * softplus(a + dt_bias)``). Intra-chunk
+        pairwise log-decay differences use local segment sums rather than
+        prefix subtraction to avoid float32 cancellation under large negative
+        decays.
+
     Shapes:
       - q, k: ``[B, T, Hk, Dk]`` (normalized via ``normalize_qk``)
       - v: ``[B, T, Hv, Dv]``
@@ -175,8 +182,25 @@ def gated_delta_chunked(
     """
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"Expected 4D q, k, v; got shapes {q.shape}, {k.shape}, {v.shape}."
+        )
+    if k.shape != q.shape:
+        raise ValueError(f"q and k shapes must match; got {q.shape} vs {k.shape}.")
     B, T, Hk, Dk = q.shape
+    if v.shape[:2] != (B, T):
+        raise ValueError(f"v batch/time shape {v.shape[:2]} does not match q {(B, T)}.")
     Hv, Dv = v.shape[-2:]
+    if Hk <= 0 or Hv <= 0 or Hv % Hk != 0:
+        raise ValueError(f"Hv ({Hv}) must be a positive multiple of Hk ({Hk}).")
+    if log_g.shape != (B, T, Hv):
+        raise ValueError(f"Expected log_g shape {(B, T, Hv)}, got {log_g.shape}.")
+    if beta.shape != (B, T, Hv):
+        raise ValueError(f"Expected beta shape {(B, T, Hv)}, got {beta.shape}.")
+    if state is not None and state.shape != (B, Hv, Dv, Dk):
+        raise ValueError(f"Expected state shape {(B, Hv, Dv, Dk)}, got {state.shape}.")
+
     out_dtype = q.dtype
     f32 = mx.float32
 
@@ -210,11 +234,15 @@ def gated_delta_chunked(
     k = k.reshape(B, Hv, num_chunks, C, Dk)
     v = v.reshape(B, Hv, num_chunks, C, Dv)
     beta = beta.reshape(B, Hv, num_chunks, C)
-    gc = mx.cumsum(log_g.reshape(B, Hv, num_chunks, C), axis=-1)
+    log_g_chunk = log_g.reshape(B, Hv, num_chunks, C)
+    gc = mx.cumsum(log_g_chunk, axis=-1)
 
     tril = mx.tril(mx.ones((C, C), dtype=mx.bool_), 0)
     strict = mx.tril(mx.ones((C, C), dtype=mx.bool_), -1)
-    diff = gc[..., :, None] - gc[..., None, :]
+    # Local segment sums sum_{m=j+1..i} log_g[m] for j <= i avoid prefix
+    # subtraction cancellation under extreme negative log decays.
+    g_rep = mx.broadcast_to(log_g_chunk[..., :, None], (B, Hv, num_chunks, C, C))
+    diff = mx.cumsum(mx.where(strict, g_rep, 0.0), axis=-2)
     decay = mx.where(tril, mx.exp(mx.where(tril, diff, 0.0)), 0.0)
 
     kb = k * beta[..., None]
@@ -246,13 +274,14 @@ def gated_delta_chunked(
         qi = q[:, :, i]
         ki = k[:, :, i]
         gi = gc[:, :, i]
+        tail_decay = mx.exp(diff[:, :, i, -1, :])
         v_new = u[:, :, i] - w[:, :, i] @ s
         o = (qi * mx.exp(gi)[..., None]) @ s + intra[:, :, i] @ v_new
         outs.append(o)
         glast = gi[..., -1]
         s = (
             s * mx.exp(glast)[..., None, None]
-            + (ki * mx.exp(glast[..., None] - gi)[..., None]).swapaxes(-1, -2) @ v_new
+            + (ki * tail_decay[..., None]).swapaxes(-1, -2) @ v_new
         )
 
     y = mx.concatenate(outs, axis=2)[:, :, :T]

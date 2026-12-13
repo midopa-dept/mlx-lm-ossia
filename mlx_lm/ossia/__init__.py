@@ -65,6 +65,7 @@ from .utils import (
     count_parameters,
     enable_grad_checkpoint,
     load_quantized_model,
+    restore_memory_guard,
     sanitize_model_path,
     save_adapter,
 )
@@ -121,6 +122,7 @@ __all__ = [
     "per_token_logprobs_from_logits",
     "precompute_ref_logprobs",
     "response_span_from_sequences",
+    "restore_memory_guard",
     "sanitize_model_path",
     "save_adapter",
     "save_checkpoint",

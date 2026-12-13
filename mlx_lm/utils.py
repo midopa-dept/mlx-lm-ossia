@@ -81,12 +81,17 @@ def can_run_metal():
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
 
+_PRESERVE_WIRED_LIMIT = False
+
+
 def maybe_set_recommended_wired_limit() -> Optional[int]:
     """Set the wired limit to the recommended size.
 
     Returns the previous limit, or ``None`` if the device reports no
-    recommended size.
+    recommended size or the caller opted to preserve its wired limit.
     """
+    if _PRESERVE_WIRED_LIMIT:
+        return None
     max_rec_size = mx.device_info().get("max_recommended_working_set_size")
     if max_rec_size is None:
         return None
