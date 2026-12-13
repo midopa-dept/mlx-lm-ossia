@@ -6,9 +6,9 @@
 commands, and adapter formats remain unchanged.
 
 The `mlx_lm.ossia` package provides QLoRA post-training built directly on MLX
-and the fork's core primitives (`grad_checkpoint`, `disable_adapters`, and
-`batch_generate(..., include_stop_tokens=True)`), designed to run comfortably
-within 16GB Apple Silicon unified memory.
+and the fork's four core primitives (`grad_checkpoint`, `disable_adapters`,
+`batch_generate(..., include_stop_tokens=True)`, and the chunked Gated DeltaNet
+training recurrence), designed for 16 GiB Apple Silicon unified memory.
 
 ## Installation
 
@@ -45,8 +45,8 @@ Dataset format (`prefs.jsonl`):
 {"messages": [{"role": "user", "content": "Compute 17 + 25."}], "chosen": "42", "rejected": "41"}
 ```
 
-Run offline DPO (or DPO+NLL / RPO with `--rpo-alpha > 0`, hash-verified
-reference caching, and resumable checkpoints):
+Run offline DPO (or DPO+NLL / RPO with `--rpo-alpha > 0`, v2 content-hashed
+reference caching, and immutable-generation resumable checkpoints):
 
 ```bash
 mlx_lm.ossia dpo \
@@ -61,17 +61,29 @@ mlx_lm.ossia dpo \
   --checkpoint-dir ./runs/dpo_ckpt --save-every-steps 10 --max-hours 7.0
 ```
 
-To resume an interrupted run from its last checkpoint:
+To resume an interrupted run from its last checkpoint, pass the **same**
+training, LoRA, dataset, and seed flags (you may extend budget flags such as
+`--epochs`, `--max-steps`, or `--max-hours`; `--output`, `--checkpoint-dir`,
+and `--ref-cache` must be disjoint paths):
 
 ```bash
 mlx_lm.ossia dpo \
   --model meta-llama/Llama-3.2-1B-Instruct \
   --data prefs.jsonl \
   --output ./adapters/dpo \
+  --bits 4 --rank 16 --lora-scale 2.0 \
+  --beta 0.1 --rpo-alpha 0.0 \
+  --lr 5e-5 --batch-size 1 --grad-accum 4 --epochs 1 \
+  --cache-limit-gb 1.0 \
   --ref-cache ./runs/dpo_ref_cache.json \
   --checkpoint-dir ./runs/dpo_ckpt \
   --resume-from ./runs/dpo_ckpt
 ```
+
+Resumable checkpoint and deadline flags (`--checkpoint-dir`,
+`--save-every-steps`, `--resume-from`, `--max-hours`) apply to `dpo` and
+`simpo`. Specifying `--max-hours` or `--save-every-steps > 0` requires
+`--checkpoint-dir`.
 
 ### 2. Reference-Free SimPO
 
@@ -120,6 +132,9 @@ mlx_lm.ossia smoke \
   --grpo-prompts 8 --grpo-group-size 4 --grpo-max-tokens 48
 ```
 
+Note: `smoke_summary.json` records the model/output paths and device metadata
+passed on the command line; redact local paths before sharing raw smoke logs.
+
 ### 5. Using Saved Adapters with Upstream `mlx-lm` Tools
 
 Saved adapters require no conversion:
@@ -146,7 +161,7 @@ VerifierFn = Callable[[dict[str, Any], str], float]
 
 It receives the original dataset record dict (`sample`) and the decoded
 completion string with trailing EOS tokens stripped (`completion`), and returns
-a scalar reward.
+a finite scalar reward.
 
 Example custom module (`my_verifiers.py`):
 
@@ -190,49 +205,73 @@ save_adapter(model, "./adapters/custom_grpo", lora_cfg)
 ## Memory & Numerical Design
 
 `mlx_lm.ossia` combines fork-level MLX runtime primitives with low-memory
-post-training formulations tailored for 16GB unified memory:
+post-training formulations aimed at 16 GiB unified memory:
 
 1. **Fused float32 per-token log-probabilities (`-mx.fast.cross_entropy`)**:
-   computes exact float32 `log P(target | prefix)` without materializing a full
-   `[B, L, V]` float32 `log_softmax` tensor.
-2. **Response-span-only vocabulary projection (`response_span`)**:
-   `split_backbone_and_head(model)` separates the transformer backbone from the
-   output projection (`lm_head` or tied `embed_tokens.as_linear` /
-   `embedding.as_linear`) so only completion hidden states
-   `hidden[:, start:end, :]` are projected into the vocabulary dimension. On
-   large-vocabulary models with long prompts, this substantially reduces logits
-   memory and matmul time while cleanly falling back to full `model(inputs)` on
-   architectures with custom logit post-processing (such as soft-capping,
-   scaling, or sharded vocabulary heads).
+   returns float32 `log P(target | prefix)` without materializing a full
+   `[B, L, V]` float32 `log_softmax` tensor, and guards masked positions via
+   `mx.where` to avoid `0 * (-inf) = NaN` on masked-vocabulary architectures.
+   On Metal GPU and float32 CPU, `mx.fast.cross_entropy` matches float32
+   `log_softmax` within `1e-5`; on CPU with `float16`/`bfloat16` inputs it
+   accumulates in reduced precision, so numerical accuracy should be verified
+   on the target backend.
+2. **Allowlisted response-span vocabulary projection (`response_span`)**:
+   `split_backbone_and_head(model)` matches an explicit exact-class allowlist
+   of verified plain causal LM implementations (`llama`, `qwen2`, `qwen3`,
+   `qwen3_next`, unsharded `qwen3_5`, and `afm7`) whose forward pass applies
+   no logit scaling, soft-capping, dummy-vocab masking, pre-head width
+   scaling, or vocabulary sharding. On allowlisted models, only the enclosing
+   batch completion interval `hidden[:, start:end, :]` is projected into the
+   vocabulary dimension (intended to avoid projecting prompt tokens on
+   long-prompt batches; when prompts in the same batch vary widely in length,
+   the batch interval widens to enclose all completions). All other
+   architectures—including subclasses and models with custom logit
+   post-processing—fall back automatically to full `model(inputs)`.
 3. **Chunked Gated DeltaNet training path (`mlx_lm.layers.recurrent`)**:
-   replaces the sequential token-by-token backward loop when `use_kernel=False`
-   (e.g., `qwen3_5` and `qwen3_next` during training) with a differentiable
-   `chunk_size=64` recurrence using float32 forward substitution for
-   `(I + A)^{-1}`. Forward substitution avoids the floating-point cancellation
-   issues of Neumann power-series approximations on repeated keys when decay
-   and `beta` approach 1, while cutting backward state retention from `O(T)` to
-   `O(T / chunk_size)`. This change is self-contained inside
-   `mlx_lm/layers/recurrent.py` and is a clean candidate for upstream
-   contribution by the maintainer.
-4. **Offline reference log-probability precomputation & hash-verified caching (DPO)**:
+   replaces the token-by-token backward loop on the `use_kernel=False` training
+   branch (unmasked scalar-gated inputs with `T > 1`, such as `qwen3_5` and
+   `qwen3_next`) with a differentiable `chunk_size=64` recurrence using float32
+   local intra-chunk decay sums and forward substitution for `(I + A)^{-1}` on
+   finite real inputs. Local segment sums prevent float32 prefix-subtraction
+   cancellation on extreme negative log-decays, and forward substitution avoids
+   Neumann power-series error on repeated keys when decay and `beta` approach
+   1. Chunking reduces sequential recurrence state boundaries from `T` to
+   `ceil(T / chunk_size)`; total backward peak memory also depends on
+   intermediate intra-chunk buffers and workload shape, and should be profiled
+   on target hardware. Inference kernels (`use_kernel=True`) remain unchanged.
+   This change is self-contained inside `mlx_lm/layers/recurrent.py` and is a
+   clean candidate for upstream contribution by the maintainer.
+4. **Offline reference log-probability precomputation & v2 hash-verified caching (DPO)**:
    computes scalar `(ref_chosen_logp, ref_rejected_logp)` once before training
-   in no-grad mode. Passing `--ref-cache` / `ref_cache_path` persists results
-   tagged with a SHA-256 fingerprint covering the tokenized pairs, normalization
-   mode, and active reference adapter weights so cached references are reused
-   safely across runs and invalidated automatically if inputs or adapters
-   change.
-5. **DPO+NLL (RPO) & likelihood-displacement telemetry**:
+   in no-grad mode, eliminating a second resident reference model during DPO
+   updates. Passing `--ref-cache` / `ref_cache_path` writes a version-2 JSON
+   cache atomically via unique temp files, tagged with a SHA-256 fingerprint
+   binding base model config/quantization/weights, forward split mode,
+   `disable_lora`/`eval_mode`, active LoRA weights/scales/dropout, tokenized
+   pairs, normalization, and a `payload_sha256` integrity digest over the
+   stored scores. Deterministic caching is refused if `eval_mode=False` with
+   nonzero LoRA dropout. Local cache files carry integrity digests against
+   accidental corruption and stale reuse, not cryptographic provenance—recompute
+   from scratch when provenance is untrusted.
+5. **DPO+NLL (RPO), pair-weighted accumulation, & likelihood-displacement telemetry**:
    DPO logs `chosen_delta` (`log pi - log pi_ref` on chosen responses) and
-   `rejected_delta` at every step to detect likelihood displacement (where both
-   chosen and rejected log-probabilities drop together). Setting
-   `--rpo-alpha > 0` adds `rpo_alpha * nll_chosen` (per-token mean NLL on chosen
-   response tokens) to anchor chosen likelihood, with exact gradient parity in
-   both joint and chain-rule split backward modes.
+   `rejected_delta` at every step to detect likelihood displacement (on
+   reference-free SimPO, these fields are `None` / unavailable). Setting
+   `--rpo-alpha > 0` adds `rpo_alpha * mean(-policy_chosen_mean_logps)`—the
+   equal-pair-weighted mean of per-token chosen NLL—with exact gradient parity
+   across joint and split backward modes. Gradient accumulation weights every
+   microbatch's gradients and metrics by its pair count (`len(batch)`) rather
+   than microbatch count, preventing bias on unequal final batches.
 6. **Exact chain-rule split backward (`split_backward=True`)**:
-   computes the detached scalar DPO/RPO/SimPO margin first, then runs separate
-   chosen and rejected backward passes. Gradients match joint backward (verified
-   in unit tests across batch sizes, label smoothing, length normalization, and
-   `rpo_alpha`) while halving peak logits memory.
+   computes detached margins in the model's active mode (never switching to
+   `eval()`, preserving parity on mode-dependent layers such as Gated DeltaNet)
+   and replays MLX global RNG state per branch before running separate chosen
+   and rejected backward passes. Holding one branch's logits tensor at a time
+   reduces combined chosen+rejected logits peak from `W_chosen + W_rejected` to
+   `max(W_chosen, W_rejected)` (approaching half only when chosen and rejected
+   response spans have equal width). Gradients match joint backward under
+   deterministic forwards or MLX-PRNG-only stochasticity; for custom non-MLX
+   stochastic modules, pass `--no-split-backward`.
 7. **Zero-extra-memory `disable_adapters(model)`**:
    temporarily sets LoRA adapter `scale = 0.0` (with atomic `try/finally`
    restoration and DoRA validation) to evaluate the frozen base reference model
@@ -244,40 +283,60 @@ post-training formulations tailored for 16GB unified memory:
    passed (supporting both named parameters and `*args` wrappers), allowing the
    same checkpointed model to run cached GRPO rollouts and `mlx_lm.generate`
    without unwrapping layers.
-9. **Resumable checkpoints & `--max-hours` graceful exit**:
-   `mlx_lm.ossia.checkpoint` atomically saves adapter weights, optimizer state,
-   and deterministic `(step, epoch, sample_index, seed)` progress so long runs
-   can checkpoint periodically (`--save-every-steps`), exit cleanly at a wall-clock
-   budget (`--max-hours`), and resume with identical step trajectories.
+9. **Immutable-generation resumable checkpoints & `--max-hours` soft deadline (DPO & SimPO)**:
+   `mlx_lm.ossia.checkpoint` validates all adapter and optimizer tensors for
+   finiteness and step consistency before writing, stages each save into a new
+   immutable `gen-<step>-<id>/` directory with per-file SHA-256 manifests and
+   MLX RNG state, fsyncs payloads, and atomically swaps a single `LATEST`
+   pointer so prior generations remain intact if a save is interrupted. On
+   resume, all digests, dataset/reference/base/config/LoRA identities, and
+   exact adapter/optimizer schemas are verified before mutating live state.
+   `--max-hours` is a soft training-loop deadline: timing starts after
+   reference precomputation and checkpoint restore, and is checked after each
+   completed optimizer step with work remaining (so `--max-hours 0` runs one
+   accumulation window unless the run is already complete). Matching resume
+   trajectories hold when data, base weights, hyperparameters, software/backend
+   versions, and deterministic or MLX-PRNG-only forwards match.
 10. **EOS stop-token preservation & Schulman `k3` KL (GRPO)**:
-    drives `batch_generate(..., include_stop_tokens=True)` so EOS tokens and
-    their behavior log-probabilities are preserved even on single-token
-    terminations, pre-fills shared prompt prefixes once per group, computes
-    `k3 = max(expm1(d) - d, 0)` with `d = log pi_ref - log pi_theta`, and guards
-    zero-variance reward groups, empty masks, and non-finite rewards/gradients.
+    drives `batch_generate(..., include_stop_tokens=True)` so terminating EOS
+    tokens and their pre-sampler model log-probabilities are preserved even on
+    single-token completions (GRPO importance ratios use recomputed old-policy
+    log-probabilities or detached current scores for `num_iterations == 1`).
+    Shared prompt prefixes are prefilled once per group, `k3 = max(expm1(d) - d, 0)`
+    clamps `d = log pi_ref - log pi_theta` to `[-20, 20]` for numerical
+    stability, and zero-variance reward groups, empty masks, and non-finite
+    rewards/gradients are guarded.
 
-### Process Footprint vs. MLX Peak Memory on 16GB Apple Silicon
+### Process Footprint vs. MLX Peak Memory on Apple Silicon
 
 On macOS unified memory, `mx.get_peak_memory()` reports peak **active** MLX
-tensor allocations, whereas the operating system process footprint (RSS /
-`phys_footprint`) also includes MLX's reusable **allocator buffer cache** and
-any Metal wired memory. When training on variable-length sequences, each new
-sequence shape can leave behind distinct cached buffers, causing OS process
-footprint to grow to 2x or more of `mx.get_peak_memory()` and triggering memory
-pressure or process termination on 16GB machines even when `mx.get_peak_memory()`
-looks well within budget.
+array allocations (displayed by the CLI in binary **GiB**, `2^30` bytes),
+whereas OS-level process metrics (`RSS`, `phys_footprint`), MLX's reusable
+buffer cache, and Metal wired pages measure overlapping but distinct aspects of
+memory usage. When training on variable-length sequences, distinct tensor
+shapes can remain resident in MLX's reusable buffer cache even when active
+allocations stay modest.
 
-To keep process footprint predictable on 16GB Apple Silicon:
+To keep allocator retention bounded on 16 GiB Apple Silicon:
 - Call `apply_memory_guard(cache_limit_gb=1.0, wired_limit_mb=0)` (enabled by
-  default on the CLI via `--cache-limit-gb 1.0`; pass `--no-memory-guard` or a
-  larger `--cache-limit-gb` on higher-memory machines).
-- Capping the allocator cache bounds retained variable-length buffers, while
-  setting `wired_limit_mb=0` prevents unintended Metal memory wiring from
-  starving macOS during multi-hour runs.
-- Pair this with `--checkpoint-dir` and `--max-hours` for long training runs so
-  progress is saved atomically and can resume cleanly across sessions.
+  default on the CLI via `--cache-limit-gb 1.0`, measured in decimal **GB**,
+  `1e9` bytes; pass `--no-memory-guard` or a larger `--cache-limit-gb` on
+  higher-memory machines).
+- Capping `--cache-limit-gb` bounds only MLX's reusable buffer cache (not
+  active tensor allocations or total OS process footprint). Setting
+  `wired_limit_mb=0` disables explicit Metal wiring and preserves that limit
+  across `mlx_lm.generate.wired_limit` and `BatchGenerator` while the guard is
+  active (restore previous limits via `restore_memory_guard(state)`).
+- Pair the guard with `--checkpoint-dir` and `--max-hours` on long DPO/SimPO
+  runs so progress checkpoints cleanly across sessions.
 
-## Measured Apple M4 16GB Smoke Benchmark
+## Historical v0.1 Baseline Smoke Benchmark (Apple M4 16 GiB)
+
+The table below records historical baseline smoke measurements collected on
+revision `c9ff03b` (upstream `ab9fe474e9e2`) **prior to v0.2 additions**
+(chunked Gated DeltaNet, response-span projection, RPO, ref caching, and
+immutable-generation checkpoints). Paired v0.2 speedup or memory comparisons are
+not asserted here.
 
 Hardware & configuration:
 - **Device:** Apple M4 (`applegpu_g16g`), 16.0 GiB unified memory (11.84 GiB recommended Metal working set)
@@ -286,11 +345,11 @@ Hardware & configuration:
 
 | Benchmark | Config | Initial → Final Metric | Peak MLX Mem | Throughput | Wall Time |
 | --- | --- | --- | ---: | ---: | ---: |
-| **Offline DPO** | 12 steps, `beta=0.1`, `B=1`, `split_backward=True`, `seq<=256` | Loss `0.6931 → 0.000038`, Margin `+0.0000 → +10.1662`, Acc `0.00 → 1.00` | **1.085 GB** | **215.6 tok/s** | `6.81s` (+ `1.37s` ref precompute) |
-| **Offline SimPO** | 10 steps, `beta=2.0`, `gamma=1.0`, `B=1`, `split_backward=True`, `seq<=256` | Loss `13.1797 → 0.000138`, Margin `-12.1797 → +9.8848`, Acc `0.00 → 1.00` | **1.085 GB** | **215.3 tok/s** | `5.68s` (0 ref precompute) |
-| **Online GRPO** | 8 prompts, `G=4`, `kl_beta=0.04`, `temp=1.0`, `exact_json` | Mean reward `0.820`, EOS rate `1.00` (32/32), `k3` KL `0.00000 → 0.00544` (`>= 0`), 7/8 nonzero grad steps | **1.076 GB** | **272–285 tok/s** steady-state decode | `12.72s` (224 gen tok) |
-| **Adapter Reload** | `mlx_lm.load(base, adapter_path=grpo_adapter)` | Loaded cleanly, `max|lora_b| = 0.000311`, valid JSON `{"answer": 378}` | — | — | `1.68s` |
+| **Offline DPO** | 12 steps, `beta=0.1`, `B=1`, `split_backward=True`, `seq<=256` | Loss `0.6931 → 0.000038`, Margin `+0.0000 → +10.1662`, Acc `0.00 → 1.00` | **1.085 GiB** | **215.6 tok/s** | `6.81s` (+ `1.37s` ref precompute) |
+| **Offline SimPO** | 10 steps, `beta=2.0`, `gamma=1.0`, `B=1`, `split_backward=True`, `seq<=256` | Loss `13.1797 → 0.000138`, Margin `-12.1797 → +9.8848`, Acc `0.00 → 1.00` | **1.085 GiB** | **215.3 tok/s** | `5.68s` (0 ref precompute) |
+| **Online GRPO** | 8 prompts, `G=4`, `kl_beta=0.04`, `temp=1.0`, `exact_json` | Mean reward `0.820`, EOS rate `1.00` (32/32), `k3` KL `0.00000 → 0.00544` (`>= 0`), 7/8 nonzero grad steps | **1.076 GiB** | **272–285 tok/s** steady-state decode | `12.72s` (224 gen tok) |
+| **Adapter Reload** | `mlx_lm.load(base, adapter_path=grpo_adapter)` | Loaded cleanly, `max_abs(lora_b) = 0.000311`, valid JSON `{"answer": 378}` | — | — | `1.68s` |
 
-All three trainers stay near **1.08 GB** peak MLX memory on a 1B model, leaving
-ample headroom on 16GB Apple Silicon for longer sequences and larger 3B–4B
-QLoRA models.
+These baseline numbers cover short (`seq <= 256`) 1B smoke runs only; larger
+models, longer sequences, and v0.2 workloads should be profiled directly on
+target hardware.

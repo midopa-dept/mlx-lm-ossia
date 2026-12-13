@@ -3,8 +3,8 @@
 A community MIT fork of [`ml-explore/mlx-lm`](https://github.com/ml-explore/mlx-lm)
 (Copyright © 2023 Apple Inc., MIT License; based on upstream `main` at
 [`ab9fe474e9e2`](https://github.com/ml-explore/mlx-lm/commit/ab9fe474e9e2bb5ce876c519ff576d0d71f06bde))
-adding 16GB Apple Silicon QLoRA post-training (**DPO**, **SimPO**, and
-verifier-hooked **GRPO**) and three core runtime primitives while remaining
+adding 16 GiB Apple Silicon QLoRA post-training (**DPO**, **SimPO**, and
+verifier-hooked **GRPO**) and four core runtime primitives while remaining
 100% compatible with `import mlx_lm` and standard `mlx-lm` LoRA adapters.
 
 ### Additions over upstream `ml-explore/mlx-lm`
@@ -15,32 +15,35 @@ verifier-hooked **GRPO**) and three core runtime primitives while remaining
   behavior (`dynamic_quant`).
 * **EOS stop-token preservation in `batch_generate`** (`mlx_lm.generate`):
   adds `include_stop_tokens: bool = False` so RL rollouts retain terminating
-  EOS tokens and their behavior log-probabilities.
+  EOS tokens and their pre-sampler log-probabilities.
 * **Zero-extra-memory `disable_adapters` context manager**
   (`mlx_lm.tuner.utils`, `mlx_lm.tuner.lora`, `mlx_lm.models.afm7.layers`):
   atomically disables LoRA layers for base-model reference passes with a
   `scale == 0` short-circuit that skips LoRA matmuls and dropout (avoiding
   fp16 `0 * inf = NaN` and RNG state drift).
 * **Chunked Gated DeltaNet training path** (`mlx_lm.layers.recurrent`):
-  replaces the `O(T)` token-by-token backward loop on the `use_kernel=False`
-  training branch with a differentiable `chunk_size=64` recurrence using
-  float32 forward substitution for `(I + A)^{-1}`, reducing backward state
-  memory and runtime on Gated DeltaNet models (`qwen3_5`, `qwen3_next`) while
-  leaving inference kernels untouched. This self-contained layer addition is
-  also a clean candidate for upstream contribution by the maintainer.
+  replaces the token-by-token backward loop on the `use_kernel=False` training
+  branch (unmasked scalar-gated inputs with `T > 1`) with a differentiable
+  `chunk_size=64` recurrence using float32 local-segment decays and forward
+  substitution for `(I + A)^{-1}`, reducing sequential state boundaries from
+  `T` to `ceil(T / 64)` on Gated DeltaNet models (`qwen3_5`, `qwen3_next`)
+  while leaving inference kernels untouched. This self-contained layer addition
+  is also a clean candidate for upstream contribution by the maintainer.
 * **`mlx_lm.ossia` post-training package** (`mlx_lm.ossia`, CLI `mlx_lm.ossia`
   / `mlx_lm ossia`): QLoRA offline DPO / DPO+NLL (RPO) with likelihood
-  displacement deltas (`chosen_delta`, `rejected_delta`), hash-verified
-  reference log-prob caching, exact chain-rule split backward, response-span
-  vocab projection, reference-free SimPO, online verifier-hooked GRPO with
-  Schulman `k3` KL regularization, resumable checkpoints (`--max-hours`), and
-  a 16GB unified-memory allocator guard (`--cache-limit-gb`). Saved adapters
-  use standard `adapters.safetensors` + `adapter_config.json` and load directly
-  with `mlx_lm.load`, `mlx_lm.generate`, and `mlx_lm.fuse`.
+  displacement deltas (`chosen_delta`, `rejected_delta`), v2 content-hashed
+  reference log-prob caching, exact chain-rule split backward, allowlisted
+  response-span vocab projection (with full-forward fallback), reference-free
+  SimPO, online verifier-hooked GRPO with Schulman `k3` KL regularization,
+  immutable-generation resumable checkpoints and `--max-hours` soft deadlines
+  (for DPO and SimPO), and an Apple Silicon unified-memory allocator guard
+  (`--cache-limit-gb`). Saved adapters use standard `adapters.safetensors` +
+  `adapter_config.json` and load directly with `mlx_lm.load`,
+  `mlx_lm.generate`, and `mlx_lm.fuse`.
 
 See **[docs/OSSIA.md](docs/OSSIA.md)** for installation, CLI and Python API
-usage, custom verifier hooks, memory architecture, and Apple M4 16GB
-benchmarks.
+usage, custom verifier hooks, memory architecture, and historical Apple M4
+16 GiB baseline smoke results.
 
 ---
 
