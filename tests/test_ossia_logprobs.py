@@ -110,6 +110,33 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
                 )
                 self.assertLess(max_diff, tol)
 
+    def test_non_contiguous_slice_logprobs_and_grads_match_reference(self):
+        mx.random.seed(1015)
+        full_logits = mx.random.normal((2, 8, 64)).astype(mx.float32)
+        full_targets = mx.random.randint(0, 64, (2, 8), dtype=mx.int32)
+
+        def fast_loss(x: mx.array) -> mx.array:
+            return mx.sum(
+                per_token_logprobs_from_logits(x[:, 1:-1, :], full_targets[:, 1:-1])
+            )
+
+        def ref_loss(x: mx.array) -> mx.array:
+            sliced = x[:, 1:-1, :]
+            t_slice = full_targets[:, 1:-1]
+            lsm = sliced - mx.logsumexp(sliced, axis=-1, keepdims=True)
+            lp = mx.take_along_axis(lsm, t_slice[..., None], axis=-1).squeeze(-1)
+            return mx.sum(lp)
+
+        fast_val, fast_grad = mx.value_and_grad(fast_loss)(full_logits)
+        ref_val, ref_grad = mx.value_and_grad(ref_loss)(full_logits)
+        mx.eval(fast_val, fast_grad, ref_val, ref_grad)
+
+        self.assertTrue(bool(mx.all(mx.isfinite(fast_grad)).item()))
+        self.assertAlmostEqual(
+            float(fast_val.item()), float(ref_val.item()), delta=1e-4
+        )
+        self.assertLess(float(mx.max(mx.abs(fast_grad - ref_grad)).item()), 1e-4)
+
     def test_right_padded_batch_matches_unpadded_single_sequences(self):
         model = _make_tiny_llama(seed=102)
         model.eval()
@@ -781,6 +808,57 @@ class TestOssiaLogprobsAndAdapters(unittest.TestCase):
         mx.eval(dm_full_g, dm_span_g)
         for (k1, v1), (k2, v2) in zip(tree_flatten(dm_full_g), tree_flatten(dm_span_g)):
             self.assertEqual(k1, k2)
+            self.assertTrue(bool(mx.all(mx.isfinite(v1)).item()), k1)
+            self.assertTrue(bool(mx.all(mx.isfinite(v2)).item()), k1)
+            self.assertLess(float(mx.max(mx.abs(v1 - v2)).item()), 1e-6, k1)
+
+        # Low-ID masked vocab (including token 0!) with token 0 in prompt & padding:
+        # inactive positions must NEVER trigger NaN gradients on Metal or CPU.
+        class LowIdVocabMaskedModel(nn.Module):
+            def __init__(self, base_llama):
+                super().__init__()
+                self.args = base_llama.args
+                self.model = base_llama.model
+                self.lm_head = base_llama.lm_head
+
+            def __call__(self, inputs):
+                logits = self.lm_head(self.model(inputs))
+                vocab_idx = mx.arange(logits.shape[-1])
+                return mx.where(vocab_idx < 10, -mx.inf, logits)
+
+        low_base = _make_tiny_llama(seed=1305, tie_word_embeddings=False)
+        apply_lora(low_base, LoRAConfig(rank=2, scale=2.0, dropout=0.0, num_layers=-1))
+        _perturb_lora_b(low_base, 0.1)
+        low_masked = LowIdVocabMaskedModel(low_base)
+        self.assertIsNone(split_backbone_and_head(low_masked))
+        low_seqs = [
+            TokenizedSequence(tokens=[0, 3, 5, 12, 15, 20], prompt_len=3),
+            TokenizedSequence(tokens=[0, 2, 4, 18, 22], prompt_len=3),
+        ]
+        l_toks, l_mask = collate_sequences(low_seqs, pad_token_id=0)
+        l_span = response_span_from_sequences(low_seqs)
+        l_lp_full, l_sum_full, _ = sequence_logprobs(low_masked, l_toks, l_mask)
+        l_lp_span, l_sum_span, _ = sequence_logprobs(
+            low_masked, l_toks, l_mask, response_span=l_span
+        )
+        mx.eval(l_lp_full, l_sum_full, l_lp_span, l_sum_span)
+        self.assertTrue(bool(mx.all(mx.isfinite(l_lp_full)).item()))
+        self.assertTrue(bool(mx.all(mx.isfinite(l_sum_full)).item()))
+        self.assertTrue(mx.allclose(l_lp_full, l_lp_span, atol=1e-6))
+        self.assertTrue(mx.allclose(l_sum_full, l_sum_span, atol=1e-6))
+        _, lm_full_g = nn.value_and_grad(
+            low_masked, lambda m: mx.sum(sequence_logprobs(m, l_toks, l_mask)[1])
+        )(low_masked)
+        _, lm_span_g = nn.value_and_grad(
+            low_masked,
+            lambda m: mx.sum(
+                sequence_logprobs(m, l_toks, l_mask, response_span=l_span)[1]
+            ),
+        )(low_masked)
+        mx.eval(lm_full_g, lm_span_g)
+        for (k1, v1), (k2, v2) in zip(tree_flatten(lm_full_g), tree_flatten(lm_span_g)):
+            self.assertEqual(k1, k2)
+            self.assertTrue(bool(mx.all(mx.isfinite(v1)).item()), k1)
             self.assertTrue(bool(mx.all(mx.isfinite(v2)).item()), k1)
             self.assertLess(float(mx.max(mx.abs(v1 - v2)).item()), 1e-6, k1)
 

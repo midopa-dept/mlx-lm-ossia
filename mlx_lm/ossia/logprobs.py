@@ -161,6 +161,10 @@ def per_token_logprobs_from_logits(
 ) -> mx.array:
     """Compute float32 per-token log-probs without ``[B, L, V]`` log_softmax.
 
+    Ensures contiguous inputs before calling ``mx.fast.cross_entropy`` (zero-copy
+    no-op when already contiguous; prevents Metal VJP view-stride issues on
+    non-contiguous slices).
+
     Args:
         logits: ``[..., V]`` unnormalized model logits.
         targets: ``[...]`` integer class indices in ``[0, V)``.
@@ -168,7 +172,28 @@ def per_token_logprobs_from_logits(
     Returns:
         ``[...]`` float32 array of ``log P(target | prefix)``.
     """
-    return -mx.fast.cross_entropy(logits, targets.astype(mx.int32))
+    return -mx.fast.cross_entropy(
+        mx.contiguous(logits), mx.contiguous(targets.astype(mx.int32))
+    )
+
+
+def _safe_masked_targets(targets: mx.array, active: mx.array) -> mx.array:
+    """Replace inactive target IDs with a guaranteed active target ID.
+
+    Prevents Metal ``CrossEntropyVJP`` from reconstructing
+    ``lse = (+inf) + (-inf) = NaN`` when an inactive (masked-out) position
+    points to a ``-inf``-masked dummy vocabulary entry (whether high or low ID).
+    Zero ``[B, L, V]`` allocations, zero host syncs, and ``mx.compile``-safe.
+    """
+    targets_i32 = targets.astype(mx.int32)
+    flat_active = active.reshape(-1)
+    flat_targets = targets_i32.reshape(-1)
+    has_active = mx.any(flat_active)
+    first_idx = mx.argmax(flat_active.astype(mx.int32))
+    fallback_id = mx.where(
+        has_active, flat_targets[first_idx], mx.array(0, dtype=mx.int32)
+    )
+    return mx.where(active, targets_i32, fallback_id)
 
 
 def _is_exact_shipped_class(cls: type, allowed: frozenset[tuple[str, str]]) -> bool:
@@ -316,34 +341,32 @@ def sequence_logprobs(
             backbone_fn, head_fn = split
             hidden = backbone_fn(inputs)
             logits_span = head_fn(hidden[:, start:end, :])
-            span_logps = per_token_logprobs_from_logits(
-                logits_span, targets[:, start:end]
-            )
-            span_mask = mask[:, start:end]
-            active_span = span_mask > 0.0
-            masked_span = mx.where(active_span, span_logps * span_mask, 0.0)
-            sum_logps = mx.sum(masked_span, axis=-1)
-            token_counts = mx.sum(mx.where(active_span, span_mask, 0.0), axis=-1)
-            if start > 0 or end < seq_len:
-                masked_logps = mx.pad(masked_span, [(0, 0), (start, seq_len - end)])
-            else:
-                masked_logps = masked_span
-            return masked_logps, sum_logps, token_counts
+        else:
+            # Non-allowlisted architecture fallback: full forward, slice span before CE.
+            logits_span = model(inputs)[:, start:end, :]
 
-        # Non-allowlisted architecture fallback: full logits restricted to span.
+        span_mask = mask[:, start:end]
+        active_span = span_mask > 0.0
+        safe_span_targets = _safe_masked_targets(targets[:, start:end], active_span)
+        span_logps = per_token_logprobs_from_logits(logits_span, safe_span_targets)
+        safe_span_mask = mx.where(active_span, span_mask, 0.0)
+        masked_span = mx.where(active_span, span_logps, 0.0) * safe_span_mask
+        sum_logps = mx.sum(masked_span, axis=-1)
+        token_counts = mx.sum(safe_span_mask, axis=-1)
         if start > 0 or end < seq_len:
-            span_indicator = mx.pad(
-                mx.ones((1, end - start), dtype=mx.float32),
-                [(0, 0), (start, seq_len - end)],
-            )
-            mask = mask * span_indicator
+            masked_logps = mx.pad(masked_span, [(0, 0), (start, seq_len - end)])
+        else:
+            masked_logps = masked_span
+        return masked_logps, sum_logps, token_counts
 
     logits = model(inputs)
-    token_logps = per_token_logprobs_from_logits(logits, targets)
     active = mask > 0.0
-    masked_logps = mx.where(active, token_logps * mask, 0.0)
+    safe_targets = _safe_masked_targets(targets, active)
+    token_logps = per_token_logprobs_from_logits(logits, safe_targets)
+    safe_mask = mx.where(active, mask, 0.0)
+    masked_logps = mx.where(active, token_logps, 0.0) * safe_mask
     sum_logps = mx.sum(masked_logps, axis=-1)
-    token_counts = mx.sum(mx.where(active, mask, 0.0), axis=-1)
+    token_counts = mx.sum(safe_mask, axis=-1)
     return masked_logps, sum_logps, token_counts
 
 

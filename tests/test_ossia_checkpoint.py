@@ -1,5 +1,6 @@
 # Copyright © 2026 midopa-dept
 
+import errno
 import hashlib
 import json
 import os
@@ -295,17 +296,22 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             sentinel = tmp_path / "sentinel.txt"
             sentinel.write_text("DO_NOT_MODIFY", encoding="utf-8")
             symlink_cache = tmp_path / "link_cache.json"
-            os.symlink(sentinel, symlink_cache)
-            out_via_link = precompute_ref_logprobs(
-                model_a,
-                pairs,
-                batch_size=2,
-                cache_path=symlink_cache,
-                recompute_on_mismatch=True,
-            )
-            self.assertEqual(out_via_link, first)
-            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_MODIFY")
-            self.assertFalse(symlink_cache.is_symlink())
+            try:
+                os.symlink(sentinel, symlink_cache)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP):
+                    raise
+            else:
+                out_via_link = precompute_ref_logprobs(
+                    model_a,
+                    pairs,
+                    batch_size=2,
+                    cache_path=symlink_cache,
+                    recompute_on_mismatch=True,
+                )
+                self.assertEqual(out_via_link, first)
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_MODIFY")
+                self.assertFalse(symlink_cache.is_symlink())
 
             # C10: Concurrent cache writers use unique temp files without colliding.
             conc_cache = tmp_path / "concurrent_cache.json"
@@ -809,25 +815,30 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             # Aliased symlinked export file pointing into resume generation rejected too!
             alias_out = tmp_path / "alias_out"
             alias_out.mkdir()
-            os.symlink(
-                ckpt_dir / gen1_name / "adapters.safetensors",
-                alias_out / "adapters.safetensors",
-            )
-            alias_overlap = parser.parse_args(
-                [
-                    "dpo",
-                    "--model",
-                    "org/m",
-                    "--data",
-                    "d.jsonl",
-                    "--resume-from",
-                    str(ckpt_dir),
-                    "--output",
-                    str(alias_out),
-                ]
-            )
-            with self.assertRaises(ValueError):
-                _validate_cli_checkpoint_and_paths(alias_overlap)
+            try:
+                os.symlink(
+                    ckpt_dir / gen1_name / "adapters.safetensors",
+                    alias_out / "adapters.safetensors",
+                )
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP):
+                    raise
+            else:
+                alias_overlap = parser.parse_args(
+                    [
+                        "dpo",
+                        "--model",
+                        "org/m",
+                        "--data",
+                        "d.jsonl",
+                        "--resume-from",
+                        str(ckpt_dir),
+                        "--output",
+                        str(alias_out),
+                    ]
+                )
+                with self.assertRaises(ValueError):
+                    _validate_cli_checkpoint_and_paths(alias_overlap)
 
             # R3 (C2): Hard-linked adapter_config.json rejected by CLI validator, AND
             # direct save_adapter atomic replacement never mutates the source inode!
@@ -835,35 +846,45 @@ class TestOssiaRefCacheAndCheckpoints(unittest.TestCase):
             hardlink_out.mkdir()
             src_cfg_path = ckpt_dir / gen1_name / "adapter_config.json"
             src_cfg_before = src_cfg_path.read_bytes()
-            os.link(src_cfg_path, hardlink_out / "adapter_config.json")
-            hardlink_overlap = parser.parse_args(
-                [
-                    "dpo",
-                    "--model",
-                    "org/m",
-                    "--data",
-                    "d.jsonl",
-                    "--resume-from",
-                    str(ckpt_dir),
-                    "--output",
-                    str(hardlink_out),
-                ]
-            )
-            with self.assertRaises(ValueError):
-                _validate_cli_checkpoint_and_paths(hardlink_overlap)
+            try:
+                os.link(src_cfg_path, hardlink_out / "adapter_config.json")
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EPERM,
+                    errno.EACCES,
+                    errno.ENOTSUP,
+                    errno.EXDEV,
+                ):
+                    raise
+            else:
+                hardlink_overlap = parser.parse_args(
+                    [
+                        "dpo",
+                        "--model",
+                        "org/m",
+                        "--data",
+                        "d.jsonl",
+                        "--resume-from",
+                        str(ckpt_dir),
+                        "--output",
+                        str(hardlink_out),
+                    ]
+                )
+                with self.assertRaises(ValueError):
+                    _validate_cli_checkpoint_and_paths(hardlink_overlap)
 
-            # Direct save_adapter replaces hard link with a fresh inode without
-            # modifying the source checkpoint's adapter_config.json!
-            save_adapter(
-                fresh,
-                hardlink_out,
-                lora_cfg,
-                extra_config={"trainer": "dpo", "model_path": "org/m"},
-            )
-            self.assertEqual(src_cfg_path.read_bytes(), src_cfg_before)
-            self.assertFalse(
-                os.path.samefile(src_cfg_path, hardlink_out / "adapter_config.json")
-            )
+                # Direct save_adapter replaces hard link with a fresh inode without
+                # modifying the source checkpoint's adapter_config.json!
+                save_adapter(
+                    fresh,
+                    hardlink_out,
+                    lora_cfg,
+                    extra_config={"trainer": "dpo", "model_path": "org/m"},
+                )
+                self.assertEqual(src_cfg_path.read_bytes(), src_cfg_before)
+                self.assertFalse(
+                    os.path.samefile(src_cfg_path, hardlink_out / "adapter_config.json")
+                )
 
             # Original checkpoint root ckpt_dir remains completely intact and loadable!
             verify_m = _make_tiny_llama(seed=410)
