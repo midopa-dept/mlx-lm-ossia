@@ -14,6 +14,7 @@ __all__ = [
     "compute_g",
     "compute_lower_bound_g",
     "create_ssm_mask",
+    "gated_delta_chunked",
     "gated_delta_ops",
     "gated_delta_update",
     "normalize_qk",
@@ -145,6 +146,119 @@ def gated_delta_ops(
     return y, state
 
 
+def gated_delta_chunked(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    log_g: mx.array,
+    beta: mx.array,
+    state: Optional[mx.array] = None,
+    chunk_size: int = 64,
+) -> Tuple[mx.array, mx.array]:
+    """Chunked gated delta rule recurrence for differentiable training.
+
+    Divides the sequence into chunks of size ``chunk_size`` (default 64),
+    inverts the strictly lower-triangular intra-chunk coupling matrix
+    ``(I + A)^{-1}`` via forward substitution in float32, and propagates only
+    chunk boundary states sequentially (``ceil(T / chunk_size)`` steps instead
+    of ``T`` steps). All operations are standard differentiable MLX ops.
+
+    Shapes:
+      - q, k: ``[B, T, Hk, Dk]`` (normalized via ``normalize_qk``)
+      - v: ``[B, T, Hv, Dv]``
+      - log_g: ``[B, T, Hv]`` (per-head log decay)
+      - beta: ``[B, T, Hv]``
+      - state: ``[B, Hv, Dv, Dk]`` or ``None``
+    Returns:
+      - y: ``[B, T, Hv, Dv]`` (same dtype as ``q``)
+      - state: ``[B, Hv, Dv, Dk]`` (float32)
+    """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    B, T, Hk, Dk = q.shape
+    Hv, Dv = v.shape[-2:]
+    out_dtype = q.dtype
+    f32 = mx.float32
+
+    if T == 0:
+        out_state = (
+            mx.zeros((B, Hv, Dv, Dk), dtype=f32) if state is None else state.astype(f32)
+        )
+        return mx.zeros((B, 0, Hv, Dv), dtype=out_dtype), out_state
+
+    if (repeat_factor := Hv // Hk) > 1:
+        q = mx.repeat(q, repeat_factor, -2)
+        k = mx.repeat(k, repeat_factor, -2)
+
+    q = q.transpose(0, 2, 1, 3).astype(f32)
+    k = k.transpose(0, 2, 1, 3).astype(f32)
+    v = v.transpose(0, 2, 1, 3).astype(f32)
+    log_g = log_g.transpose(0, 2, 1).astype(f32)
+    beta = beta.transpose(0, 2, 1).astype(f32)
+
+    C = min(chunk_size, T)
+    pad = (C - T % C) % C
+    if pad:
+        q = mx.pad(q, [(0, 0), (0, 0), (0, pad), (0, 0)])
+        k = mx.pad(k, [(0, 0), (0, 0), (0, pad), (0, 0)])
+        v = mx.pad(v, [(0, 0), (0, 0), (0, pad), (0, 0)])
+        log_g = mx.pad(log_g, [(0, 0), (0, 0), (0, pad)])
+        beta = mx.pad(beta, [(0, 0), (0, 0), (0, pad)])
+
+    num_chunks = (T + pad) // C
+    q = q.reshape(B, Hv, num_chunks, C, Dk)
+    k = k.reshape(B, Hv, num_chunks, C, Dk)
+    v = v.reshape(B, Hv, num_chunks, C, Dv)
+    beta = beta.reshape(B, Hv, num_chunks, C)
+    gc = mx.cumsum(log_g.reshape(B, Hv, num_chunks, C), axis=-1)
+
+    tril = mx.tril(mx.ones((C, C), dtype=mx.bool_), 0)
+    strict = mx.tril(mx.ones((C, C), dtype=mx.bool_), -1)
+    diff = gc[..., :, None] - gc[..., None, :]
+    decay = mx.where(tril, mx.exp(mx.where(tril, diff, 0.0)), 0.0)
+
+    kb = k * beta[..., None]
+    vb = v * beta[..., None]
+    a = mx.where(strict, (kb @ k.swapaxes(-1, -2)) * decay, 0.0)
+
+    # Invert (I + A) via forward substitution (row by row) rather than a
+    # Neumann power series, avoiding fp32 cancellation under repeated keys
+    # when decay ~ 1 and beta ~ 1.
+    eye = mx.eye(C, dtype=f32)
+    rows = [mx.broadcast_to(eye[0], a.shape[:-2] + (C,))]
+    for i in range(1, C):
+        prev = mx.stack(rows, axis=-2)
+        rows.append(eye[i] - (a[..., i : i + 1, :i] @ prev)[..., 0, :])
+    t_inv = mx.stack(rows, axis=-2)
+
+    u = t_inv @ vb
+    w = t_inv @ (kb * mx.exp(gc)[..., None])
+
+    s = (
+        mx.zeros((B, Hv, Dk, Dv), dtype=f32)
+        if state is None
+        else state.astype(f32).swapaxes(-1, -2)
+    )
+    intra = (q @ k.swapaxes(-1, -2)) * decay
+
+    outs = []
+    for i in range(num_chunks):
+        qi = q[:, :, i]
+        ki = k[:, :, i]
+        gi = gc[:, :, i]
+        v_new = u[:, :, i] - w[:, :, i] @ s
+        o = (qi * mx.exp(gi)[..., None]) @ s + intra[:, :, i] @ v_new
+        outs.append(o)
+        glast = gi[..., -1]
+        s = (
+            s * mx.exp(glast)[..., None, None]
+            + (ki * mx.exp(glast[..., None] - gi)[..., None]).swapaxes(-1, -2) @ v_new
+        )
+
+    y = mx.concatenate(outs, axis=2)[:, :, :T]
+    return y.transpose(0, 2, 1, 3).astype(out_dtype), s.swapaxes(-1, -2)
+
+
 def gated_delta_update(
     q: mx.array,
     k: mx.array,
@@ -170,6 +284,23 @@ def gated_delta_update(
     beta = mx.sigmoid(b)
     if allow_neg_eigval:
         beta = beta * 2.0
+
+    # Use the differentiable chunked recurrence during training (use_kernel=False)
+    # for scalar per-head decay without masks, avoiding O(T) Python-loop state
+    # retention on backward passes (e.g., Qwen3.5 and Qwen3-Next).
+    if (
+        not use_kernel
+        and mask is None
+        and lower_bound is None
+        and not allow_neg_eigval
+        and a.ndim == 3
+        and A_log.ndim == 1
+        and dt_bias.ndim == 1
+        and q.shape[1] > 1
+    ):
+        log_g = -mx.exp(A_log.astype(mx.float32)) * nn.softplus(a + dt_bias)
+        return gated_delta_chunked(q, k, v, log_g, beta, state)
+
     if lower_bound is None:
         g = compute_g(A_log, a, dt_bias)
     else:
