@@ -45,7 +45,8 @@ Dataset format (`prefs.jsonl`):
 {"messages": [{"role": "user", "content": "Compute 17 + 25."}], "chosen": "42", "rejected": "41"}
 ```
 
-Run offline DPO:
+Run offline DPO (or DPO+NLL / RPO with `--rpo-alpha > 0`, hash-verified
+reference caching, and resumable checkpoints):
 
 ```bash
 mlx_lm.ossia dpo \
@@ -53,7 +54,23 @@ mlx_lm.ossia dpo \
   --data prefs.jsonl \
   --output ./adapters/dpo \
   --bits 4 --rank 16 --lora-scale 2.0 \
-  --beta 0.1 --lr 5e-5 --batch-size 1 --grad-accum 4 --epochs 1
+  --beta 0.1 --rpo-alpha 0.0 \
+  --lr 5e-5 --batch-size 1 --grad-accum 4 --epochs 1 \
+  --cache-limit-gb 1.0 \
+  --ref-cache ./runs/dpo_ref_cache.json \
+  --checkpoint-dir ./runs/dpo_ckpt --save-every-steps 10 --max-hours 7.0
+```
+
+To resume an interrupted run from its last checkpoint:
+
+```bash
+mlx_lm.ossia dpo \
+  --model meta-llama/Llama-3.2-1B-Instruct \
+  --data prefs.jsonl \
+  --output ./adapters/dpo \
+  --ref-cache ./runs/dpo_ref_cache.json \
+  --checkpoint-dir ./runs/dpo_ckpt \
+  --resume-from ./runs/dpo_ckpt
 ```
 
 ### 2. Reference-Free SimPO
@@ -178,38 +195,87 @@ post-training formulations tailored for 16GB unified memory:
 1. **Fused float32 per-token log-probabilities (`-mx.fast.cross_entropy`)**:
    computes exact float32 `log P(target | prefix)` without materializing a full
    `[B, L, V]` float32 `log_softmax` tensor.
-2. **Offline reference log-probability precomputation (DPO)**:
+2. **Response-span-only vocabulary projection (`response_span`)**:
+   `split_backbone_and_head(model)` separates the transformer backbone from the
+   output projection (`lm_head` or tied `embed_tokens.as_linear` /
+   `embedding.as_linear`) so only completion hidden states
+   `hidden[:, start:end, :]` are projected into the vocabulary dimension. On
+   large-vocabulary models with long prompts, this substantially reduces logits
+   memory and matmul time while cleanly falling back to full `model(inputs)` on
+   architectures with custom logit post-processing (such as soft-capping,
+   scaling, or sharded vocabulary heads).
+3. **Chunked Gated DeltaNet training path (`mlx_lm.layers.recurrent`)**:
+   replaces the sequential token-by-token backward loop when `use_kernel=False`
+   (e.g., `qwen3_5` and `qwen3_next` during training) with a differentiable
+   `chunk_size=64` recurrence using float32 forward substitution for
+   `(I + A)^{-1}`. Forward substitution avoids the floating-point cancellation
+   issues of Neumann power-series approximations on repeated keys when decay
+   and `beta` approach 1, while cutting backward state retention from `O(T)` to
+   `O(T / chunk_size)`. This change is self-contained inside
+   `mlx_lm/layers/recurrent.py` and is a clean candidate for upstream
+   contribution by the maintainer.
+4. **Offline reference log-probability precomputation & hash-verified caching (DPO)**:
    computes scalar `(ref_chosen_logp, ref_rejected_logp)` once before training
-   in eval/no-grad mode. Training requires zero extra reference-model memory
-   and cuts per-step forward compute in half.
-3. **Exact chain-rule split backward (`split_backward=True`)**:
-   computes the detached scalar DPO/SimPO margin first, then runs separate
-   chosen and rejected backward passes weighted by
-   `w = (beta / B) * (sigmoid(-margin) - eps)`. Gradients match joint
-   backward (verified in unit tests across batch sizes, label smoothing, and
-   length normalization) while halving peak `[B, L, V]` logits memory.
-4. **Zero-extra-memory `disable_adapters(model)`**:
+   in no-grad mode. Passing `--ref-cache` / `ref_cache_path` persists results
+   tagged with a SHA-256 fingerprint covering the tokenized pairs, normalization
+   mode, and active reference adapter weights so cached references are reused
+   safely across runs and invalidated automatically if inputs or adapters
+   change.
+5. **DPO+NLL (RPO) & likelihood-displacement telemetry**:
+   DPO logs `chosen_delta` (`log pi - log pi_ref` on chosen responses) and
+   `rejected_delta` at every step to detect likelihood displacement (where both
+   chosen and rejected log-probabilities drop together). Setting
+   `--rpo-alpha > 0` adds `rpo_alpha * nll_chosen` (per-token mean NLL on chosen
+   response tokens) to anchor chosen likelihood, with exact gradient parity in
+   both joint and chain-rule split backward modes.
+6. **Exact chain-rule split backward (`split_backward=True`)**:
+   computes the detached scalar DPO/RPO/SimPO margin first, then runs separate
+   chosen and rejected backward passes. Gradients match joint backward (verified
+   in unit tests across batch sizes, label smoothing, length normalization, and
+   `rpo_alpha`) while halving peak logits memory.
+7. **Zero-extra-memory `disable_adapters(model)`**:
    temporarily sets LoRA adapter `scale = 0.0` (with atomic `try/finally`
    restoration and DoRA validation) to evaluate the frozen base reference model
    in place. All LoRA forward paths short-circuit on `self.scale == 0` before
    dropout and low-rank matmuls, eliminating fp16 `0 * inf = NaN` hazards,
    preserving RNG state, and skipping adapter compute during reference passes.
-5. **Cache-aware, idempotent `grad_checkpoint`**:
+8. **Cache-aware, idempotent `grad_checkpoint`**:
    automatically bypasses `mx.checkpoint` whenever a non-`None` KV cache is
    passed (supporting both named parameters and `*args` wrappers), allowing the
    same checkpointed model to run cached GRPO rollouts and `mlx_lm.generate`
    without unwrapping layers.
-6. **EOS stop-token preservation & shared prefix KV caching (GRPO)**:
-   drives `batch_generate(..., include_stop_tokens=True)` so EOS tokens and
-   their behavior log-probabilities are preserved even on single-token
-   terminations, preventing length runaway and empty-completion `0/0` NaNs.
-   Each prompt prefix is prefilled once and shared across all `G` group
-   rollouts.
-7. **Schulman non-negative `k3` KL & stability guards**:
-   computes `k3 = max(expm1(d) - d, 0)` with `d = log pi_ref - log pi_theta`,
-   guards zero-variance reward groups to exact zero advantage, guards empty
-   completion masks against `0/0` NaNs, and uses `AdamW(..., bias_correction=True)`
-   with gradient norm clipping and per-step `mx.clear_cache()`.
+9. **Resumable checkpoints & `--max-hours` graceful exit**:
+   `mlx_lm.ossia.checkpoint` atomically saves adapter weights, optimizer state,
+   and deterministic `(step, epoch, sample_index, seed)` progress so long runs
+   can checkpoint periodically (`--save-every-steps`), exit cleanly at a wall-clock
+   budget (`--max-hours`), and resume with identical step trajectories.
+10. **EOS stop-token preservation & Schulman `k3` KL (GRPO)**:
+    drives `batch_generate(..., include_stop_tokens=True)` so EOS tokens and
+    their behavior log-probabilities are preserved even on single-token
+    terminations, pre-fills shared prompt prefixes once per group, computes
+    `k3 = max(expm1(d) - d, 0)` with `d = log pi_ref - log pi_theta`, and guards
+    zero-variance reward groups, empty masks, and non-finite rewards/gradients.
+
+### Process Footprint vs. MLX Peak Memory on 16GB Apple Silicon
+
+On macOS unified memory, `mx.get_peak_memory()` reports peak **active** MLX
+tensor allocations, whereas the operating system process footprint (RSS /
+`phys_footprint`) also includes MLX's reusable **allocator buffer cache** and
+any Metal wired memory. When training on variable-length sequences, each new
+sequence shape can leave behind distinct cached buffers, causing OS process
+footprint to grow to 2x or more of `mx.get_peak_memory()` and triggering memory
+pressure or process termination on 16GB machines even when `mx.get_peak_memory()`
+looks well within budget.
+
+To keep process footprint predictable on 16GB Apple Silicon:
+- Call `apply_memory_guard(cache_limit_gb=1.0, wired_limit_mb=0)` (enabled by
+  default on the CLI via `--cache-limit-gb 1.0`; pass `--no-memory-guard` or a
+  larger `--cache-limit-gb` on higher-memory machines).
+- Capping the allocator cache bounds retained variable-length buffers, while
+  setting `wired_limit_mb=0` prevents unintended Metal memory wiring from
+  starving macOS during multi-hour runs.
+- Pair this with `--checkpoint-dir` and `--max-hours` for long training runs so
+  progress is saved atomically and can resume cleanly across sessions.
 
 ## Measured Apple M4 16GB Smoke Benchmark
 

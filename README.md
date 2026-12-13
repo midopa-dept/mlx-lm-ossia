@@ -21,12 +21,22 @@ verifier-hooked **GRPO**) and three core runtime primitives while remaining
   atomically disables LoRA layers for base-model reference passes with a
   `scale == 0` short-circuit that skips LoRA matmuls and dropout (avoiding
   fp16 `0 * inf = NaN` and RNG state drift).
+* **Chunked Gated DeltaNet training path** (`mlx_lm.layers.recurrent`):
+  replaces the `O(T)` token-by-token backward loop on the `use_kernel=False`
+  training branch with a differentiable `chunk_size=64` recurrence using
+  float32 forward substitution for `(I + A)^{-1}`, reducing backward state
+  memory and runtime on Gated DeltaNet models (`qwen3_5`, `qwen3_next`) while
+  leaving inference kernels untouched. This self-contained layer addition is
+  also a clean candidate for upstream contribution by the maintainer.
 * **`mlx_lm.ossia` post-training package** (`mlx_lm.ossia`, CLI `mlx_lm.ossia`
-  / `mlx_lm ossia`): QLoRA offline DPO (precomputed reference logprobs + exact
-  chain-rule split backward), reference-free SimPO, and online verifier-hooked
-  GRPO with Schulman `k3` KL regularization. Saved adapters use standard
-  `adapters.safetensors` + `adapter_config.json` and load directly with
-  `mlx_lm.load`, `mlx_lm.generate`, and `mlx_lm.fuse`.
+  / `mlx_lm ossia`): QLoRA offline DPO / DPO+NLL (RPO) with likelihood
+  displacement deltas (`chosen_delta`, `rejected_delta`), hash-verified
+  reference log-prob caching, exact chain-rule split backward, response-span
+  vocab projection, reference-free SimPO, online verifier-hooked GRPO with
+  Schulman `k3` KL regularization, resumable checkpoints (`--max-hours`), and
+  a 16GB unified-memory allocator guard (`--cache-limit-gb`). Saved adapters
+  use standard `adapters.safetensors` + `adapter_config.json` and load directly
+  with `mlx_lm.load`, `mlx_lm.generate`, and `mlx_lm.fuse`.
 
 See **[docs/OSSIA.md](docs/OSSIA.md)** for installation, CLI and Python API
 usage, custom verifier hooks, memory architecture, and Apple M4 16GB
